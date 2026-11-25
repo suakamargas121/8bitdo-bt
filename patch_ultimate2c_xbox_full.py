@@ -50,12 +50,15 @@ Cave and handler are hand-written TC32 assembled with the tc32-elf toolchain;
 the machine code is embedded byte for byte. Everything else stays stock.
 """
 import argparse
+import hashlib
 import struct
 import zlib
 from pathlib import Path
 
 WRAPPER_SIZE = 0x1C
 IMAGE_BASE = 0x6000
+EXPECTED_FLASH_LEN = 0x12400
+EXPECTED_CONTROLLER_PID = 0x301B
 
 PNP_VALUE_FILE = 0x11488
 STOCK_PNP = bytes.fromhex("02 c8 2d 02 60 01 00")
@@ -107,7 +110,7 @@ def update_telink_crc(data):
     if payload[0x08:0x0C].tobytes() != b"KNLT":
         raise SystemExit("not a Telink KNLT firmware payload")
     hsize = struct.unpack_from("<I", payload, 0x18)[0]
-    if hsize > len(payload) or (hsize & 0x0F) != 4:
+    if hsize < 8 or hsize > len(payload) or (hsize & 0x0F) != 4:
         raise SystemExit(f"invalid Telink hsize 0x{hsize:x}")
     crc_without_word = zlib.crc32(payload[: hsize - 4]) & 0xFFFFFFFF
     stored_crc = (~crc_without_word) & 0xFFFFFFFF
@@ -116,10 +119,24 @@ def update_telink_crc(data):
 
 
 def patch_firmware(src, dst):
+    if not src.is_file():
+        raise SystemExit(f"input firmware not found: {src}")
+    if src.resolve() == dst.resolve():
+        raise SystemExit(f"refusing to overwrite input firmware in-place: {dst}")
+
     data = bytearray(src.read_bytes())
+    expected_size = WRAPPER_SIZE + EXPECTED_FLASH_LEN
+    if len(data) != expected_size:
+        raise SystemExit(f"unexpected firmware size {len(data)} bytes (expected {expected_size})")
 
     if data[0:4] != bytes.fromhex("6a 00 01 00"):
         raise SystemExit(f"input is not the 1.06 beta (header {data[0:4].hex(' ')})")
+
+    _, addr, length, pid = struct.unpack_from("<IIII", data, 0)
+    if addr != IMAGE_BASE or length != EXPECTED_FLASH_LEN or pid != EXPECTED_CONTROLLER_PID:
+        raise SystemExit(
+            f"unexpected wrapper metadata: addr=0x{addr:x} len=0x{length:x} pid=0x{pid:x}"
+        )
 
     got = bytes(data[PNP_VALUE_FILE:PNP_VALUE_FILE + len(STOCK_PNP)])
     if got != STOCK_PNP:
@@ -136,6 +153,18 @@ def patch_firmware(src, dst):
     got = bytes(data[HOOK_FILE:HOOK_FILE + len(STOCK_HOOK)])
     if got != STOCK_HOOK:
         raise SystemExit(f"hook site is not stock at 0x{HOOK_FILE:x}: {got.hex(' ')}")
+
+    out_val = struct.unpack_from("<HBBIIIII", data, ENTRY_VALUE_OUTPUT)
+    if out_val[3] != 1 or out_val[6] != 0:
+        raise SystemExit(
+            f"output value entry is not stock at 0x{ENTRY_VALUE_OUTPUT:x}: len={out_val[3]} cb=0x{out_val[6]:x}"
+        )
+
+    out_ref = struct.unpack_from("<HBBIIIII", data, ENTRY_REF_OUTPUT)
+    if out_ref[3] != 2:
+        raise SystemExit(
+            f"output ref entry is not stock at 0x{ENTRY_REF_OUTPUT:x}: len={out_ref[3]}"
+        )
 
     if data[CAVE_FILE:CAVE_FILE + TRAILER_LEN] != bytes(TRAILER_LEN):
         raise SystemExit("trailer is not empty")
@@ -166,7 +195,9 @@ def patch_firmware(src, dst):
     struct.pack_into("<I", data, ENTRY_REF_OUTPUT + 12, fw_addr(STATIC_REF_FILE))
 
     stored_crc = update_telink_crc(data)
+    dst.parent.mkdir(parents=True, exist_ok=True)
     dst.write_bytes(data)
+    sha = hashlib.sha256(data).hexdigest()
 
     print(f"patched {src} -> {dst}")
     print(f"PnP ID      @0x{PNP_VALUE_FILE:x}: {STOCK_PNP.hex(' ')} -> {bytes(pnp).hex(' ')}")
@@ -179,6 +210,7 @@ def patch_firmware(src, dst):
     print(f"static ref  @0x{STATIC_REF_FILE:x} (fw 0x{fw_addr(STATIC_REF_FILE):x}): {STATIC_REF.hex(' ')} (report 3, output)")
     print(f"output att  @0x{ENTRY_VALUE_OUTPUT:x}: len {OUTPUT_VALUE_LEN}, ref -> 0x{fw_addr(STATIC_REF_FILE):x}")
     print(f"updated Telink CRC: 0x{stored_crc:08x}")
+    print(f"SHA-256:            {sha}")
 
 
 def main():

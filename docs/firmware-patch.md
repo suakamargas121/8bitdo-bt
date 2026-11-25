@@ -3,8 +3,8 @@
 This document describes exactly what the firmware patches change in the 8BitDo Ultimate 2C Wireless (`0x301B`, Telink B80 SoC) firmware, why each change exists, and the technical evidence behind each decision.
 
 Two build scripts are provided:
-1. `build_fixed_firmware.py` $\rightarrow$ [`ultimate2c-xbox-windows-rumble.dat`](../ultimate2c-xbox-windows-rumble.dat): Tailored for Windows 11 / 10 native XInput (`xinputhid.sys`) with full force-feedback rumble, $2.5\times$ PWM scaling, and verified stick/trigger axes. Also compatible with macOS and Linux.
-2. `patch_ultimate2c_xbox_full.py` $\rightarrow$ `ultimate2c-1.06beta-xbox-full.dat`: The original macOS Apple Silicon target with Elite V2 identity (`045E:0B22`).
+1. [`build_fixed_firmware.py`](../build_fixed_firmware.py) $\rightarrow$ `ultimate2c-xbox-windows-rumble.dat`: Tailored for Windows 11 / 10 native XInput (`xinputhid.sys`) with full force-feedback rumble, $2.5\times$ PWM scaling, and verified stick/trigger axes. Also compatible with macOS and Linux.
+2. [`patch_ultimate2c_xbox_full.py`](../patch_ultimate2c_xbox_full.py) $\rightarrow$ `ultimate2c-1.06beta-xbox-full.dat`: The original macOS Apple Silicon target with Elite V2 identity (`045E:0B22`).
 
 ---
 
@@ -20,7 +20,7 @@ Gamepads operate differently across operating systems over Bluetooth Low Energy 
 ### Windows 11
 - Windows uses the kernel-mode driver **`xinputhid.sys`** (`C:\Windows\System32\drivers\xinputhid.sys`) to bind BLE gamepads into the standard XInput subsystem (Controllers 0..3).
 - **Code 10 ("Device Cannot Start")**: If the Bluetooth HID Report Descriptor does not adhere to Microsoft's precise Xbox layout specifications or is missing mandatory Force Feedback (rumble) Usages in Output Report 3, `xinputhid.sys` fails during driver initialization (`DriverEntry` / `0x140003ed4`) and leaves a yellow exclamation mark in Device Manager.
-- **Dead Rumble in Stock Firmware**: The stock 8BitDo firmware ships with a broken 1-byte Output Characteristic pointing to unpopulated RAM (`0x842E14`), making wireless rumble impossible out of the box on all operating systems.
+- **Dead Rumble in Stock Firmware**: The stock 8BitDo firmware ships with a broken 1-byte Output Characteristic (`0x1181C`, pointing to `0x84315C` with a null write callback) and an Output Report Reference (`0x11834`) pointing to unpopulated RAM (`0x842E14`), making wireless rumble impossible out of the box on all operating systems.
 
 ---
 
@@ -31,8 +31,8 @@ The stock 1.06 beta firmware is a 74,780-byte `.dat` file:
 | Region | File Offset | Notes |
 |---|---|---|
 | Wrapper | `0x00..0x1C` | 28-byte header |
-| Payload | `0x1C..0x12400` | 74,752 bytes; `KNLT` tag at payload + 8 |
-| Covered by CRC | payload start to `0x1233C` | `hsize` (payload + 0x18) is `0x12324`; CRC32 stored at `hsize - 4` |
+| Payload | `0x1C..0x1241C` | 74,752 bytes (`0x12400`); `KNLT` tag at payload + 8 |
+| Covered by CRC | `0x1C..0x1233C` | `hsize` (payload + `0x18`) is `0x12324`; CRC32 stored at `hsize - 4` (file `0x1233C..0x12340`) |
 | Trailer | `0x12340..0x1241C` | 220 zero bytes, **not** covered by the CRC |
 
 Firmware memory addresses in disassembly map to file offsets as:
@@ -54,7 +54,7 @@ $$\text{file} = \text{fw} - 0x6000 + 0x1C$$
 | 8 | Output Attr Length | `0x11820` | `1` byte | `8` bytes |
 | 9 | Output Write Callback | `0x1182C` | `0` (null / no handler) | `0x183A9` (`fw_addr(0x123C4) \| 1`) |
 | 10 | Output Report Reference | `0x11840` | `0x842E14` (unpopulated RAM) | `0x183C6` (points to static `[03 02]`) |
-| 11 | Telink CRC32 | `0x1233C` | `0x2638C6C6` (stock) | Recomputed and verified |
+| 11 | Telink CRC32 | `0x1233C` | `0xE3E9A9C9` (stock) | `0x3B9BDCBC` (recomputed and verified) |
 
 ---
 

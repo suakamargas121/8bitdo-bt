@@ -14,13 +14,41 @@
 # by the flash tool.
 
 set -euo pipefail
-cd "$(dirname "$0")"
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+CALLER_PWD="$PWD"
+
+resolve_path() {
+  case "$1" in
+    /*) printf '%s\n' "$1" ;;
+    *) printf '%s/%s\n' "$CALLER_PWD" "$1" ;;
+  esac
+}
+
+sha256_file() {
+  if command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print $1}'
+  elif command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$1"
+  else
+    echo "ERROR: no SHA-256 tool found (shasum, sha256sum, or python3)" >&2
+    exit 1
+  fi
+}
 
 # Firmware builds this script will flash: the deterministic result of patching
 # the official 1.06 beta with patch-xbox-full-firmware.sh.
 XBOX_FULL_SHA256="18e2c710def1832177b17dbade1f81b9f2aa8c11bf7e5ce71567d0e6d05f34c1"
 
-FW="${1:-ultimate2c-1.06beta-xbox-full.dat}"
+if [ -n "${1:-}" ]; then
+  FW="$(resolve_path "$1")"
+else
+  FW="$SCRIPT_DIR/ultimate2c-1.06beta-xbox-full.dat"
+fi
+
+cd "$SCRIPT_DIR"
 
 if [ ! -f "$FW" ]; then
   echo "no such file: $FW" >&2
@@ -29,7 +57,7 @@ if [ ! -f "$FW" ]; then
 fi
 
 echo "verifying firmware..."
-ACTUAL="$(shasum -a 256 "$FW" | awk '{print $1}')"
+ACTUAL="$(sha256_file "$FW")"
 if [ "$ACTUAL" != "$XBOX_FULL_SHA256" ]; then
   echo "ERROR: this is not the expected patched firmware." >&2
   echo "  expected sha256: $XBOX_FULL_SHA256" >&2
@@ -49,6 +77,11 @@ if [ "${I_UNDERSTAND_BRICK_RISK:-}" != "1" ]; then
   exit 2
 fi
 
+if ! command -v clang >/dev/null 2>&1; then
+  echo "ERROR: 'clang' is required to build the macOS USB boot tools." >&2
+  exit 1
+fi
+
 echo "building boot tools..."
 mkdir -p build
 clang -O2 -Wall -Wextra -framework IOKit -framework CoreFoundation \
@@ -60,7 +93,8 @@ mkdir -p backups
 BACKUP="backups/controller-flash-$(date +%Y%m%d-%H%M%S).bin"
 echo "backing up current controller flash to $BACKUP ..."
 if ./build/ultimate2c_boot_backup 0x6000 0x12400 "$BACKUP"; then
-  echo "  backup saved ($(stat -f%z "$BACKUP") bytes)"
+  BACKUP_SIZE="$(wc -c < "$BACKUP" | tr -d ' ')"
+  echo "  backup saved ($BACKUP_SIZE bytes)"
 else
   echo "ERROR: backup failed - refusing to flash." >&2
   exit 1

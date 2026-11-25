@@ -77,9 +77,7 @@ For the fit between raw bytes and framework values, brute force beats
 guesswork: for every element (each stick axis, each trigger), try every byte,
 byte pair, endianness, encoding and sign, and score the mean absolute error
 against what the framework reported. The winning candidate *is* the layout.
-This is how the Xbox layout was confirmed: `LeftX` = report byte 2 (16-bit
-pair high byte), `LeftY` = byte 4, `RightX` = byte 6, `RightY` = byte 8,
-triggers from byte 9, hat byte 12, buttons bytes 13/14.
+This is how the Xbox 19-byte input payload was confirmed (0-indexed payload bytes, or +1 when Report ID `0x01` is prefixed): `LeftX` = bytes `0..1` (16-bit LE), `LeftY` = bytes `2..3`, `RightX` = bytes `4..5`, `RightY` = bytes `6..7`, `LT` = bytes `8..9`, `RT` = bytes `10..11`, hat = byte `12`, buttons = bytes `13..14`.
 
 ### 2. Find the firmware code path to change
 
@@ -116,8 +114,8 @@ above, cross-checked against two public references: SDL's
 `SDL_hidapi_xboxone.c` (packet ids, rumble packet format) and xpadneo's
 protocol documentation (descriptor, button bit positions, paddle byte).
 
-The two formats are documented side by side in
-[firmware-patch.md](firmware-patch.md#3-5-input-reports-the-code-cave).
+The two formats are documented in
+[firmware-patch.md](firmware-patch.md#5-input-report-rewriting-code-cave).
 
 ### 4. Inject code: the cave
 
@@ -424,13 +422,13 @@ Attribute entries are 24 bytes each, starting at file `0x11504`, struct
 | 1 | properties (0x01 read, 0x02 write, 0x03 read+write) |
 | 2 | UUID length (2) |
 | 3 | attribute length (value size in bytes) |
-| 4 | pointer to the UUID (file address, two bytes) |
-| 5 | pointer to the value (file address or RAM address) |
+| 4 | pointer to the UUID (`fw` address of a two-byte UUID) |
+| 5 | pointer to the value (`fw` address or RAM address) |
 | 6 | write callback (firmware address, thumb bit set) |
 | 7 | unused |
 
 Scanning this table for known UUIDs (2A4D report, 2908 report reference,
-2A4E report map) maps the characteristics and is the fastest way to find what
+2A4B report map) maps the characteristics and is the fastest way to find what
 to change for a GATT-level patch. Firmware addresses in fields 4-6 use the
 `fw` space; convert with `fw = file - 0x1C + 0x6000` when cross-checking
 against a disassembly listing in file space.
@@ -447,8 +445,8 @@ Discovered during this project; reuse them instead of re-deriving:
 | Motor scheduler | `0x9B30` | `(left, right, duration)`; the known motor handler passes duration 30 |
 | Report map value | `0x11414` | stock 116 bytes; GATT entry at `0x11864` |
 | PnP ID value | `0x11488` | 7 bytes: source, VID LE, PID LE, version LE |
-| Input characteristic value buffer (handle 0x19) | RAM `0x843170` entry at `0x1174C` | |
-| Input characteristic value buffer (handle 0x1D) | RAM `0x843148` entry at `0x117AC` | the one that notifies |
+| Input characteristic value buffer (handle 0x19) | RAM `0x843170` entry at `0x1175C` | |
+| Input characteristic value buffer (handle 0x1D) | RAM `0x843148` entry at `0x117BC` | the one that notifies |
 | Output characteristic value entry | `0x1181C` | length at +4, write callback at +16 |
 | Output report reference entry | `0x11834` | value pointer at +12 |
 | CRC | stored at `0x1233C` | `hsize` 0x12324 at payload+0x18; trailer starts `0x12340` |
@@ -585,9 +583,9 @@ Telink's TC32 core is based on ARM Thumb with slight opcode adjustments:
   incremental.
 - The controller resets itself when flashing finishes, disconnects from USB
   and comes back over Bluetooth (first to the previously paired identity).
-- `backups/` in this repo holds full pre-flash images; restoring one is the
-  same `./build/ultimate2c_boot_flash` command while the controller is in
-  BOOT mode.
+- `backups/` in this repo holds full pre-flash images; restoring one uses
+  `py -3.12 flash_ultimate2c.py backups/<backup>.bin` on Windows (or
+  `./build/ultimate2c_boot_flash` on macOS) while the controller is in BOOT mode.
 - Version bytes visible in the flasher output live at `0x01017040`.
 
 ## From zero: checklist for a new patch

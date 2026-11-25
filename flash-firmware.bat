@@ -1,44 +1,68 @@
 @echo off
-setlocal
-
-cd /d "%~dp0"
+setlocal EnableExtensions
 
 echo ==================================================================
 echo  8BitDo Ultimate 2C Wireless: XInput Bluetooth Firmware Flasher
 echo ==================================================================
 echo.
 
-where py >nul 2>nul
-if %errorlevel% equ 0 (
-    set PY_CMD=py -3.12
-) else (
-    where python >nul 2>nul
-    if %errorlevel% equ 0 (
-        set PY_CMD=python
-    ) else (
-        echo [!] ERROR: Python is not found in PATH.
-        echo Please install Python 3.10+ from python.org or Microsoft Store.
-        pause
-        exit /b 1
+set "PY_CMD="
+set "HAS_HID="
+
+for %%P in ("py -3.12" "py -3" "python" "python3") do (
+    if not defined PY_CMD (
+        %%~P -c "import sys; assert sys.version_info >= (3, 10)" >nul 2>nul
+        if not errorlevel 1 (
+            %%~P -c "import hid; assert hasattr(hid, 'device')" >nul 2>nul
+            if not errorlevel 1 (
+                set "PY_CMD=%%~P"
+                set "HAS_HID=1"
+            )
+        )
     )
 )
 
-%PY_CMD% -c "import hid" >nul 2>nul
-if %errorlevel% neq 0 (
-    echo [*] Installing required 'hidapi' package...
+if not defined PY_CMD (
+    for %%P in ("py -3.12" "py -3" "python" "python3") do (
+        if not defined PY_CMD (
+            %%~P -c "import sys; assert sys.version_info >= (3, 10)" >nul 2>nul
+            if not errorlevel 1 (
+                set "PY_CMD=%%~P"
+            )
+        )
+    )
+)
+
+if not defined PY_CMD (
+    echo [!] ERROR: Python 3.10+ was not found in PATH.
+    echo Please install Python 3.10+ from python.org or Microsoft Store.
+    if /i not "%NO_PAUSE%"=="1" pause
+    exit /b 1
+)
+
+if not defined HAS_HID (
+    echo [*] Installing required 'hidapi' package using %PY_CMD%...
     %PY_CMD% -m pip install hidapi
-    if %errorlevel% neq 0 (
+    if errorlevel 1 (
         echo [!] ERROR: Failed to install hidapi.
-        pause
+        if /i not "%NO_PAUSE%"=="1" pause
+        exit /b 1
+    )
+    %PY_CMD% -c "import hid; assert hasattr(hid, 'device')" >nul 2>nul
+    if errorlevel 1 (
+        echo [!] ERROR: 'hidapi' did not provide hid.device. Check for conflicting 'hid' package.
+        if /i not "%NO_PAUSE%"=="1" pause
         exit /b 1
     )
 )
 
-%PY_CMD% flash_ultimate2c.py ultimate2c-xbox-windows-rumble.dat %*
+%PY_CMD% "%~dp0flash_ultimate2c.py" %*
+set "EXIT_CODE=%errorlevel%"
 
-if %errorlevel% neq 0 (
+if %EXIT_CODE% neq 0 (
     echo.
-    echo [*] Command finished with code %errorlevel%.
+    echo [*] Command finished with code %EXIT_CODE%.
 )
 
-pause
+if /i not "%NO_PAUSE%"=="1" pause
+exit /b %EXIT_CODE%

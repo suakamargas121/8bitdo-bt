@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""8BitDo Ultimate 2C Wireless: Windows/Cross-Platform USB Boot Flasher & Backup Tool.
+"""8BitDo Ultimate 2C Wireless: Cross-Platform USB Boot Flasher & Backup Tool.
 
 Replicates the protocol of ultimate2c_boot_flash.c and ultimate2c_boot_backup.c
 using python-hidapi.
@@ -21,6 +21,7 @@ import os
 import struct
 import sys
 import time
+import zlib
 from pathlib import Path
 
 try:
@@ -31,12 +32,23 @@ except ImportError:
         "  py -3.12 -m pip install hidapi  (or pip install hidapi)"
     )
 
+if not hasattr(hid, "device"):
+    sys.exit(
+        "ERROR: Wrong 'hid' package is installed (missing hid.device).\n"
+        "Uninstall 'hid' and install 'hidapi':\n"
+        "  pip uninstall -y hid && pip install hidapi"
+    )
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+DEFAULT_FIRMWARE_NAME = "ultimate2c-xbox-windows-rumble.dat"
+DEFAULT_BACKUP_DIR = SCRIPT_DIR / "backups"
+
 VENDOR_8BITDO = 0x2DC8
 PID_ULTIMATE_2C_BOOT = 0x3208
 EXPECTED_CONTROLLER_PID = 0x301B
 
 REPORT_ID_PREFIX = 5
-BUFFER_SIZE = 65                                    # 1 dummy byte + 64 data bytes
+BUFFER_SIZE = 65                                    # 1 hidapi report-ID byte (0x00) + 64 data bytes
 BOOT_PAYLOAD_OFFSET = 18                            # payload offset in received report
 BOOT_MAX_READ = 46                                  # 46 bytes
 BOOT_MAX_WRITE = 46                                 # 46 bytes
@@ -45,25 +57,64 @@ DAT_WRAPPER_SIZE = 0x1C                             # 28 bytes
 DEFAULT_FLASH_ADDR = 0x6000
 DEFAULT_FLASH_LEN = 0x12400                         # 74,752 bytes
 
-KNOWN_PATCHED_SHA256 = "18e2c710def1832177b17dbade1f81b9f2aa8c11bf7e5ce71567d0e6d05f34c1"
+KNOWN_FIRMWARE_SHA256 = {
+    "d4d2d7f7209487623a2b28cdbbd8e15a4506a2256065cff1b357d780969d15ef": (
+        "Windows 11 Native XInput + 2.4G Rumble (ultimate2c-xbox-windows-rumble.dat)"
+    ),
+    "18e2c710def1832177b17dbade1f81b9f2aa8c11bf7e5ce71567d0e6d05f34c1": (
+        "macOS Xbox Elite BLE Full (ultimate2c-1.06beta-xbox-full.dat)"
+    ),
+    "11c8d195d3ca76da24a33ba92ad9d7ae8ad6f455244864bed4c66898e9074bfb": (
+        "Official 8BitDo Stock v1.06 Beta (model 0x301B)"
+    ),
+}
 
 
-def crc16_modbus(data: bytes) -> int:
+def _build_crc16_modbus_table() -> tuple[int, ...]:
+    table = []
+    for i in range(256):
+        crc = i
+        for _ in range(8):
+            crc = (crc >> 1) ^ 0xA001 if (crc & 1) else (crc >> 1)
+        table.append(crc & 0xFFFF)
+    return tuple(table)
+
+
+_CRC16_MODBUS_TABLE = _build_crc16_modbus_table()
+
+
+def crc16_modbus(data: bytes | bytearray | memoryview) -> int:
     """Calculate Modbus CRC16 matching the Telink / 8BitDo bootloader."""
     crc = 0xFFFF
+    table = _CRC16_MODBUS_TABLE
     for byte in data:
-        crc ^= byte
-        for _ in range(8):
-            if crc & 1:
-                crc = (crc >> 1) ^ 0xA001
-            else:
-                crc >>= 1
+        crc = (crc >> 8) ^ table[(crc ^ byte) & 0xFF]
     return crc & 0xFFFF
+
+
+def verify_telink_payload(payload: bytes) -> int:
+    """Verify Telink KNLT magic and header-size CRC32 before erasing flash."""
+    if len(payload) != DEFAULT_FLASH_LEN:
+        raise ValueError(f"Invalid payload length: {len(payload)} (expected {DEFAULT_FLASH_LEN})")
+    if payload[0x08:0x0C] != b"KNLT":
+        raise ValueError("Invalid firmware payload: missing Telink 'KNLT' signature")
+    hsize = struct.unpack_from("<I", payload, 0x18)[0]
+    if hsize < 8 or hsize > len(payload) or (hsize & 0x0F) != 4:
+        raise ValueError(f"Invalid Telink image size header: 0x{hsize:x}")
+
+    expected_crc = (~zlib.crc32(payload[: hsize - 4])) & 0xFFFFFFFF
+    stored_crc = struct.unpack_from("<I", payload, hsize - 4)[0]
+    if stored_crc != expected_crc:
+        raise ValueError(
+            f"Firmware Telink CRC32 mismatch: stored 0x{stored_crc:08x}, expected 0x{expected_crc:08x}"
+        )
+    return stored_crc
 
 
 class Ultimate2cBootDevice:
     def __init__(self, device_handle):
         self.dev = device_handle
+        self._tx_buf = bytearray(BUFFER_SIZE)
 
     @classmethod
     def open(cls):
@@ -71,11 +122,39 @@ class Ultimate2cBootDevice:
         devices = hid.enumerate(VENDOR_8BITDO, PID_ULTIMATE_2C_BOOT)
         if not devices:
             return None
-        dev_info = devices[0]
-        h = hid.device()
-        h.open_path(dev_info["path"])
-        h.set_nonblocking(False)
-        return cls(h)
+        last_err = None
+        for dev_info in devices:
+            h = hid.device()
+            try:
+                h.open_path(dev_info["path"])
+                h.set_nonblocking(False)
+                inst = cls(h)
+                inst._drain_input()
+                return inst
+            except Exception as e:
+                last_err = e
+                try:
+                    h.close()
+                except Exception:
+                    pass
+        raise RuntimeError(
+            f"Found {len(devices)} 8BitDo Boot device(s) (2DC8:3208) but failed to open: {last_err}"
+        )
+
+    def _drain_input(self) -> None:
+        """Discard any stale buffered HID input reports without blocking."""
+        try:
+            self.dev.set_nonblocking(True)
+            for _ in range(32):
+                if not self.dev.read(64):
+                    break
+        except Exception:
+            pass
+        finally:
+            try:
+                self.dev.set_nonblocking(False)
+            except Exception:
+                pass
 
     def close(self):
         try:
@@ -91,50 +170,79 @@ class Ultimate2cBootDevice:
         crc: int = 0,
         total_len: int = 0,
         offset: int = 0,
-        payload: bytes = b"",
+        payload: bytes | bytearray | memoryview = b"",
         wait_response: bool = True,
         timeout_ms: int = 2000,
     ) -> bytes:
-        """Send a 65-byte Output Report (0x00 dummy + 0x05 prefix + 63 bytes) and read response."""
-        report = bytearray(BUFFER_SIZE)
-        report[0] = 0                       # Windows dummy report ID (device has no report ID)
-        report[1] = REPORT_ID_PREFIX       # 8BitDo prefix byte (0x05)
-        struct.pack_into("<H", report, 2, cmd)
-        struct.pack_into("<H", report, 4, cmd_params)
-        struct.pack_into("<H", report, 6, length)
-        struct.pack_into("<H", report, 8, crc)
-        struct.pack_into("<I", report, 10, total_len)
-        struct.pack_into("<I", report, 14, offset)
+        """Send a 65-byte Output Report (0x00 hidapi report ID + 0x05 prefix + 63 bytes) and read response."""
+        report = self._tx_buf
+        report[0] = 0                       # hidapi dummy report ID (device has no HID report IDs)
+        report[1] = REPORT_ID_PREFIX        # 8BitDo prefix byte (0x05)
+        struct.pack_into("<HHHHII", report, 2, cmd, cmd_params, length, crc, total_len, offset)
 
-        if payload:
-            if len(payload) > BOOT_MAX_WRITE:
-                raise ValueError(f"Payload too large: {len(payload)} > {BOOT_MAX_WRITE}")
-            report[18 : 18 + len(payload)] = payload
+        plen = len(payload)
+        if plen > BOOT_MAX_WRITE:
+            raise ValueError(f"Payload too large: {plen} > {BOOT_MAX_WRITE}")
+        if plen:
+            report[BOOT_PAYLOAD_OFFSET : BOOT_PAYLOAD_OFFSET + plen] = payload
+        if plen < BOOT_MAX_WRITE:
+            tail_start = BOOT_PAYLOAD_OFFSET + plen
+            report[tail_start:BUFFER_SIZE] = b"\x00" * (BUFFER_SIZE - tail_start)
 
-        res = self.dev.write(bytes(report))
-        if res < 0:
-            raise IOError("hid_write failed while sending boot command")
+        try:
+            res = self.dev.write(bytes(report))
+        except Exception as e:
+            raise IOError(f"hid_write failed while sending boot command {cmd}: {e}") from e
+        if res <= 0:
+            raise IOError(f"hid_write failed while sending boot command {cmd} (returned {res})")
 
         if not wait_response:
             return b""
 
-        # Read response report
-        start_time = time.time()
-        while (time.time() - start_time) * 1000 < timeout_ms:
-            resp = self.dev.read(64, 100)
+        # Read response report (block cleanly in hid_read_timeout until packet arrives)
+        deadline = time.monotonic() + (timeout_ms / 1000.0)
+        while True:
+            remaining_ms = int((deadline - time.monotonic()) * 1000.0)
+            if remaining_ms <= 0:
+                break
+            wait_ms = min(200, max(1, remaining_ms))
+            t0 = time.monotonic()
+            try:
+                resp = self.dev.read(64, wait_ms)
+            except Exception as e:
+                raise IOError(f"hid_read failed on command {cmd}: {e}") from e
             if resp:
                 resp_bytes = bytes(resp)
                 if len(resp_bytes) >= BOOT_PAYLOAD_OFFSET:
                     return resp_bytes
-            time.sleep(0.002)
+            elif time.monotonic() - t0 < 0.0005:
+                time.sleep(0.001)
 
         raise TimeoutError(f"Timeout waiting for response to command {cmd}")
 
+    @staticmethod
+    def _expect_ack(resp: bytes, expected_param: int, label: str) -> None:
+        if len(resp) < BOOT_PAYLOAD_OFFSET:
+            raise RuntimeError(f"{label} short ack: {len(resp)} bytes")
+        resp_cmd, resp_param = struct.unpack_from("<HH", resp, 2)
+        if resp_cmd != 0 or resp_param != expected_param:
+            raise RuntimeError(f"{label} unexpected ack: cmd={resp_cmd} param={resp_param}")
+
     def identify(self) -> int:
         """Command 8: returns controller model PID (0x301B)."""
-        resp = self.send_boot_command(cmd=8, cmd_params=0, length=4, total_len=4, offset=0)
-        pid = struct.unpack_from("<H", resp, BOOT_PAYLOAD_OFFSET)[0]
-        return pid
+        last_err = None
+        for attempt in range(3):
+            try:
+                resp = self.send_boot_command(cmd=8, cmd_params=0, length=4, total_len=4, offset=0)
+                if len(resp) < BOOT_PAYLOAD_OFFSET + 2:
+                    raise RuntimeError(f"identify response too short: {len(resp)} bytes")
+                return struct.unpack_from("<H", resp, BOOT_PAYLOAD_OFFSET)[0]
+            except (TimeoutError, IOError, RuntimeError) as e:
+                last_err = e
+                if attempt < 2:
+                    self._drain_input()
+                    time.sleep(0.02)
+        raise last_err
 
     def read_version(self) -> tuple[int, int, bytes]:
         """Read 8 bytes at 0x01017040 (version string)."""
@@ -144,41 +252,65 @@ class Ultimate2cBootDevice:
         return main_ver, beta_ver, ver_bytes
 
     def boot_read(self, address: int, length: int) -> bytes:
-        """Command 5: Read flash chunk (up to 46 bytes)."""
+        """Command 5: Read flash chunk (up to 46 bytes) with transient retry."""
+        if length <= 0:
+            raise ValueError(f"Invalid read length: {length}")
         if length > BOOT_MAX_READ:
             length = BOOT_MAX_READ
-        resp = self.send_boot_command(
-            cmd=5, cmd_params=0, length=length, total_len=length, offset=address
-        )
-        resp_param = struct.unpack_from("<H", resp, 4)[0]
-        if resp_param != 5:
-            raise RuntimeError(f"Unexpected read ACK at 0x{address:x}: param={resp_param}")
-        return resp[BOOT_PAYLOAD_OFFSET : BOOT_PAYLOAD_OFFSET + length]
+        last_err = None
+        for attempt in range(3):
+            try:
+                resp = self.send_boot_command(
+                    cmd=5, cmd_params=0, length=length, total_len=length, offset=address
+                )
+                self._expect_ack(resp, 5, f"read at 0x{address:x}")
+                if len(resp) < BOOT_PAYLOAD_OFFSET + length:
+                    raise RuntimeError(
+                        f"Short read payload at 0x{address:x}: got {len(resp)} bytes, need {BOOT_PAYLOAD_OFFSET + length}"
+                    )
+                return resp[BOOT_PAYLOAD_OFFSET : BOOT_PAYLOAD_OFFSET + length]
+            except (TimeoutError, IOError, RuntimeError) as e:
+                last_err = e
+                if attempt < 2:
+                    self._drain_input()
+                    time.sleep(0.01)
+        raise last_err
 
     def boot_erase(self, address: int, length: int):
         """Command 4: Erase flash region."""
         resp = self.send_boot_command(
-            cmd=4, cmd_params=0, length=0, crc=0, total_len=length, offset=address
+            cmd=4,
+            cmd_params=0,
+            length=0,
+            crc=0,
+            total_len=length,
+            offset=address,
+            timeout_ms=10000,
         )
-        resp_param = struct.unpack_from("<H", resp, 4)[0]
-        if resp_param != 4:
-            raise RuntimeError(f"Erase failed: param={resp_param}")
+        self._expect_ack(resp, 4, "erase")
 
-    def boot_write_chunk(self, address: int, chunk: bytes, total_len: int):
+    def boot_write_chunk(self, address: int, chunk: bytes | bytearray | memoryview, total_len: int):
         """Command 3: Write flash chunk (up to 46 bytes) with Modbus CRC."""
         crc = crc16_modbus(chunk)
-        resp = self.send_boot_command(
-            cmd=3,
-            cmd_params=0,
-            length=len(chunk),
-            crc=crc,
-            total_len=total_len,
-            offset=address,
-            payload=chunk,
-        )
-        resp_param = struct.unpack_from("<H", resp, 4)[0]
-        if resp_param != 3:
-            raise RuntimeError(f"Write chunk failed at 0x{address:x}: param={resp_param}")
+        for attempt in range(2):
+            try:
+                resp = self.send_boot_command(
+                    cmd=3,
+                    cmd_params=0,
+                    length=len(chunk),
+                    crc=crc,
+                    total_len=total_len,
+                    offset=address,
+                    payload=chunk,
+                )
+                self._expect_ack(resp, 3, f"write chunk at 0x{address:x}")
+                return
+            except (TimeoutError, IOError):
+                if attempt == 0:
+                    self._drain_input()
+                    time.sleep(0.01)
+                    continue
+                raise
 
     def boot_reset(self):
         """Command 7: Reset controller back into runtime firmware."""
@@ -186,12 +318,12 @@ class Ultimate2cBootDevice:
 
     def dump_flash(self, address: int, length: int, progress_cb=None) -> bytes:
         """Read flash memory sequentially in 46-byte chunks."""
-        data = bytearray()
+        data = bytearray(length)
         done = 0
         while done < length:
             chunk_len = min(length - done, BOOT_MAX_READ)
             chunk = self.boot_read(address + done, chunk_len)
-            data.extend(chunk)
+            data[done : done + len(chunk)] = chunk
             done += len(chunk)
             if progress_cb:
                 progress_cb(done, length)
@@ -200,13 +332,13 @@ class Ultimate2cBootDevice:
     def write_flash(self, address: int, payload: bytes, progress_cb=None):
         """Erase and write flash memory sequentially."""
         total_len = len(payload)
+        view = memoryview(payload)
         self.boot_erase(address, total_len)
 
         done = 0
         while done < total_len:
             chunk_len = min(total_len - done, BOOT_MAX_WRITE)
-            chunk = payload[done : done + chunk_len]
-            self.boot_write_chunk(address + done, chunk, total_len)
+            self.boot_write_chunk(address + done, view[done : done + chunk_len], total_len)
             done += chunk_len
             if progress_cb:
                 progress_cb(done, total_len)
@@ -214,12 +346,13 @@ class Ultimate2cBootDevice:
     def verify_flash(self, address: int, expected: bytes, progress_cb=None):
         """Read back and verify byte-for-byte."""
         total_len = len(expected)
+        view = memoryview(expected)
         done = 0
         while done < total_len:
             chunk_len = min(total_len - done, BOOT_MAX_READ)
             chunk = self.boot_read(address + done, chunk_len)
-            expected_chunk = expected[done : done + chunk_len]
-            if chunk != expected_chunk:
+            expected_chunk = view[done : done + chunk_len]
+            if memoryview(chunk) != expected_chunk:
                 for i, (b_got, b_exp) in enumerate(zip(chunk, expected_chunk)):
                     if b_got != b_exp:
                         offset = address + done + i
@@ -233,42 +366,54 @@ class Ultimate2cBootDevice:
 
 
 def progress_printer(label: str):
-    last_print = [0]
+    start_time = time.monotonic()
+    last_print = [0.0]
+
     def cb(done, total):
-        pct = (done / total) * 100
-        now = time.time()
+        now = time.monotonic()
         if now - last_print[0] > 0.08 or done == total:
+            pct = (done / total) * 100
             bar_len = 30
             filled = int(bar_len * done // total)
             bar = "#" * filled + "-" * (bar_len - filled)
-            sys.stdout.write(f"\r  {label}: [{bar}] {pct:5.1f}% ({done}/{total} bytes)")
+            if done == total:
+                elapsed = max(0.001, now - start_time)
+                rate_kbs = (total / 1024.0) / elapsed
+                sys.stdout.write(
+                    f"\r  {label}: [{bar}] {pct:5.1f}% ({done}/{total} bytes, {elapsed:.1f}s, {rate_kbs:.1f} KB/s)\n"
+                )
+            else:
+                sys.stdout.write(f"\r  {label}: [{bar}] {pct:5.1f}% ({done}/{total} bytes)")
             sys.stdout.flush()
             last_print[0] = now
-        if done == total:
-            sys.stdout.write("\n")
+
     return cb
 
 
-def parse_firmware_file(path: Path) -> tuple[int, int, bytes]:
-    """Parse a .dat firmware or raw .bin file."""
-    raw = path.read_bytes()
-    if len(raw) < 74752:
+def parse_firmware_bytes(raw: bytes, label: str) -> tuple[int, int, bytes, int]:
+    """Parse raw .dat firmware or .bin dump bytes and verify Telink CRC32."""
+    if len(raw) < DEFAULT_FLASH_LEN:
         raise ValueError(f"Firmware file too small ({len(raw)} bytes)")
 
     # Check for 8BitDo .dat wrapper (28 bytes)
-    if len(raw) >= DAT_WRAPPER_SIZE + DEFAULT_FLASH_LEN:
-        version, addr, length, pid = struct.unpack_from("<IIII", raw, 0)
+    if len(raw) == DAT_WRAPPER_SIZE + DEFAULT_FLASH_LEN:
+        _, addr, length, pid = struct.unpack_from("<IIII", raw, 0)
         if addr == DEFAULT_FLASH_ADDR and length == DEFAULT_FLASH_LEN and pid == EXPECTED_CONTROLLER_PID:
             payload = raw[DAT_WRAPPER_SIZE : DAT_WRAPPER_SIZE + length]
-            return addr, length, payload
+            crc = verify_telink_payload(payload)
+            return addr, length, payload, crc
 
-    # If raw flash dump (74,752 bytes)
+    # Raw flash dump (74,752 bytes)
     if len(raw) == DEFAULT_FLASH_LEN:
-        return DEFAULT_FLASH_ADDR, DEFAULT_FLASH_LEN, raw
+        crc = verify_telink_payload(raw)
+        return DEFAULT_FLASH_ADDR, DEFAULT_FLASH_LEN, raw, crc
 
-    raise ValueError(
-        f"Unrecognized firmware format in {path.name}: size {len(raw)} bytes"
-    )
+    raise ValueError(f"Unrecognized firmware format in {label}: size {len(raw)} bytes")
+
+
+def parse_firmware_file(path: Path) -> tuple[int, int, bytes, int]:
+    """Parse a .dat firmware or raw .bin file and verify its Telink CRC32."""
+    return parse_firmware_bytes(path.read_bytes(), path.name)
 
 
 def perform_backup(boot_dev: Ultimate2cBootDevice, out_path: Path):
@@ -282,14 +427,23 @@ def perform_backup(boot_dev: Ultimate2cBootDevice, out_path: Path):
     return data
 
 
+def resolve_firmware_path(firmware_arg: str) -> Path:
+    path = Path(firmware_arg)
+    if not path.exists() and firmware_arg == DEFAULT_FIRMWARE_NAME:
+        fallback = SCRIPT_DIR / DEFAULT_FIRMWARE_NAME
+        if fallback.exists():
+            return fallback
+    return path
+
+
 def main():
     parser = argparse.ArgumentParser(
-        description="8BitDo Ultimate 2C Wireless Windows USB Boot Flasher & Backup Tool"
+        description="8BitDo Ultimate 2C Wireless USB Boot Flasher & Backup Tool"
     )
     parser.add_argument(
         "firmware",
         nargs="?",
-        default="ultimate2c-xbox-windows-rumble.dat",
+        default=DEFAULT_FIRMWARE_NAME,
         help="Path to .dat firmware or .bin flash dump to write.",
     )
     parser.add_argument(
@@ -305,6 +459,11 @@ def main():
         help="Detect device in BOOT mode and display info without modifying flash.",
     )
     parser.add_argument(
+        "--verify-only",
+        action="store_true",
+        help="Read back controller flash and verify against firmware without writing.",
+    )
+    parser.add_argument(
         "--confirm",
         "--yes",
         "-y",
@@ -314,12 +473,43 @@ def main():
     args = parser.parse_args()
 
     print("==================================================================")
-    print(" 8BitDo Ultimate 2C Wireless - USB Bootloader Tool (Windows/Cross)")
+    print(" 8BitDo Ultimate 2C Wireless - USB Bootloader Tool")
     print("==================================================================")
+
+    # Pre-validate firmware before touching hardware (when flashing or verifying)
+    fw_path = None
+    addr = length = crc = 0
+    payload = b""
+    fw_sha = ""
+    if not args.info and args.backup is None:
+        fw_path = resolve_firmware_path(args.firmware)
+        if not fw_path.is_file():
+            sys.exit(f"[-] Firmware file not found: {fw_path}")
+
+        fw_bytes = fw_path.read_bytes()
+        fw_sha = hashlib.sha256(fw_bytes).hexdigest()
+        try:
+            addr, length, payload, crc = parse_firmware_bytes(fw_bytes, fw_path.name)
+        except ValueError as e:
+            sys.exit(f"[-] Refusing invalid firmware '{fw_path}': {e}")
+
+    # Pre-validate backup destination before touching hardware
+    backup_target = None
+    if args.backup is not None:
+        if args.backup:
+            backup_target = Path(args.backup)
+            if backup_target.exists() and backup_target.is_dir():
+                sys.exit(f"[-] Backup target is a directory, expected a file path: {backup_target}")
+        else:
+            timestamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+            backup_target = DEFAULT_BACKUP_DIR / f"controller-flash-{timestamp}.bin"
 
     # Locate boot device
     print("\nScanning for 8BitDo controller in BOOT mode (2DC8:3208)...")
-    boot_dev = Ultimate2cBootDevice.open()
+    try:
+        boot_dev = Ultimate2cBootDevice.open()
+    except RuntimeError as e:
+        sys.exit(f"[-] {e}")
     if not boot_dev:
         print("\n[!] Controller not found in BOOT mode.")
         print("To enter BOOT mode:")
@@ -351,32 +541,29 @@ def main():
             return
 
         # Backup-only mode
-        if args.backup is not None:
-            if args.backup:
-                b_path = Path(args.backup)
-            else:
-                timestamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-                b_path = Path("backups") / f"controller-flash-{timestamp}.bin"
-            perform_backup(boot_dev, b_path)
+        if backup_target is not None:
+            perform_backup(boot_dev, backup_target)
             return
 
-        # Flash mode
-        fw_path = Path(args.firmware)
-        if not fw_path.exists():
-            sys.exit(f"[-] Firmware file not found: {fw_path}")
-
-        print(f"\nFirmware to flash: {fw_path}")
-        fw_bytes = fw_path.read_bytes()
-        fw_sha = hashlib.sha256(fw_bytes).hexdigest()
-        print(f"Firmware SHA-256: {fw_sha}")
-
-        if fw_sha == KNOWN_PATCHED_SHA256:
-            print("[+] Verified: Matches known-good Xbox Elite XInput patched firmware!")
+        # Flash / Verify-only info
+        print(f"\nFirmware file:     {fw_path}")
+        print(f"Firmware SHA-256:  {fw_sha}")
+        print(f"Telink CRC32:      0x{crc:08x} (verified)")
+        known_desc = KNOWN_FIRMWARE_SHA256.get(fw_sha)
+        if known_desc:
+            print(f"[+] Verified build: {known_desc}")
         else:
-            print("[*] Note: File SHA-256 differs from stock patched image.")
+            print("[*] Note: Custom firmware build (Telink KNLT + CRC32 valid).")
+        print(f"Target memory:     0x{addr:04X}..0x{addr+length:04X} ({length} bytes)")
 
-        addr, length, payload = parse_firmware_file(fw_path)
-        print(f"Target memory: 0x{addr:04X}..0x{addr+length:04X} ({length} bytes)")
+        if args.verify_only:
+            print("\nReading back flash for byte-for-byte verification (read-only)...")
+            try:
+                boot_dev.verify_flash(addr, payload, progress_printer("Verifying"))
+                print("[+] Verification SUCCESS: Controller flash matches firmware byte-for-byte!")
+                return
+            except Exception as e:
+                sys.exit(f"[-] Verification failed: {e}")
 
         # Risk confirmation
         env_risk = os.environ.get("I_UNDERSTAND_BRICK_RISK") == "1"
@@ -385,15 +572,19 @@ def main():
             print(" WARNING: Flashing firmware carries risk of bricking.")
             print(" A backup of your current flash will be automatically saved.")
             print("=" * 66)
-            ans = input("Proceed with flashing? [y/N]: ").strip().lower()
+            try:
+                ans = input("Proceed with flashing? [y/N]: ").strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                print("\nAborted.")
+                sys.exit(1)
             if ans not in ("y", "yes"):
                 print("Aborted by user.")
                 sys.exit(0)
 
         # 1. Mandatory pre-flash backup
         timestamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-        backup_file = Path("backups") / f"pre-flash-{timestamp}.bin"
-        print(f"\n[Step 1/4] Taking mandatory pre-flash backup...")
+        backup_file = DEFAULT_BACKUP_DIR / f"pre-flash-{timestamp}.bin"
+        print("\n[Step 1/4] Taking mandatory pre-flash backup...")
         try:
             perform_backup(boot_dev, backup_file)
         except Exception as e:
@@ -404,7 +595,7 @@ def main():
         boot_dev.write_flash(addr, payload, progress_printer("Writing"))
 
         # 3. Readback verify
-        print(f"\n[Step 3/4] Reading back flash for byte-for-byte verification...")
+        print("\n[Step 3/4] Reading back flash for byte-for-byte verification...")
         try:
             boot_dev.verify_flash(addr, payload, progress_printer("Verifying"))
             print("[+] Verification SUCCESS: Readback matches payload byte-for-byte!")
@@ -414,7 +605,7 @@ def main():
             sys.exit(2)
 
         # 4. Reboot
-        print(f"\n[Step 4/4] Resetting controller into runtime firmware...")
+        print("\n[Step 4/4] Resetting controller into runtime firmware...")
         boot_dev.boot_reset()
         print("\n" + "=" * 66)
         print(" FLASH COMPLETE!")

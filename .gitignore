@@ -17,3 +17,9 @@ build/
 backups/
 *.dat
 *.bin
+
+# Personal / sensitive / unrelated documents (never commit)
+github-recovery-codes.txt
+*recovery-codes*.txt
+*.docx
+*.pdf

@@ -23,8 +23,8 @@ A custom Telink TC32 firmware patch transforms the controller's Bluetooth presen
 
 3. **Wire-Format Report Rewriting**:
    - Injected TC32 code translates stock 10-byte DirectInput reports into standard 19-byte Xbox reports on every packet frame.
-   - Fixes swapped LT/RT triggers and analog stick axes.
-   - Provides full 16-bit high-resolution stick and trigger precision.
+   - Fixes swapped LT/RT triggers and remaps 8-bit sticks into 16-bit Xbox axis fields.
+   - Provides full 16-bit high-resolution trigger/axis formatting (with 8-bit stick values byte-duplicated to 16-bit and 10-bit shifted triggers).
 
 4. **macOS Support**:
    - Fully recognized by Apple's `GameController.framework` and `CoreHaptics` on Apple Silicon and Intel macOS.
@@ -50,44 +50,55 @@ Flashing modified firmware is done entirely at your own risk. The author is not 
 
 ## Quick Start (Windows)
 
-### 1. Flash the Firmware
+### 1. Build the Patched Firmware
+Place `8bitdo-ultimate-2c-wireless_v1.06-beta_model-0x301B.dat` in the repo root and build `ultimate2c-xbox-windows-rumble.dat`:
+```powershell
+py -3.12 build_fixed_firmware.py
+```
+
+### 2. Flash the Firmware
 1. Turn off the controller (hold Home button until the light turns off).
 2. Put the controller in **Bootloader Mode**: hold **`LB` + `RB`**, then plug the USB-C cable into your PC. The LED ring will stay off and the device enumerates as `8BitDo Boot` (`2DC8:3208`).
-3. Double-click [`flash-firmware.bat`](flash-firmware.bat) (or run `py -3.12 flash_ultimate2c.py ultimate2c-xbox-windows-rumble.dat`).
+3. Double-click [`flash-firmware.bat`](flash-firmware.bat) (or run `py -3.12 flash_ultimate2c.py ultimate2c-xbox-windows-rumble.dat`). Useful flags: `--info`, `--backup [FILE]`, `--verify-only`, `--confirm`.
 4. Wait for flashing and verification to reach 100%. Unplug the USB cable.
 
-### 2. Pair Over Bluetooth
+### 3. Pair Over Bluetooth
 1. In Windows Settings -> **Bluetooth & devices**:
    - If previously paired, click `...` on the controller -> **Remove device** (clears cached descriptors).
 2. Hold the pairing button on top of the controller until the indicator blinks rapidly.
 3. Click **Add device** -> **Bluetooth** -> select **Xbox Wireless Controller**.
 
-### 3. Verify Inputs and Rumble
+### 4. Verify Inputs and Rumble
 - **Test vibration**:
   ```powershell
   py -3.12 test_rumble.py
   ```
-  Tests Left heavy motor, Right light motor, 100% full rumble, and a 4-step dynamic speed staircase.
+  Runs a 5-stage sequence (Left heavy motor, Right light motor, 100% both motors, heartbeat buzz, and a 4-step dynamic speed staircase). Supports `-c/--controller`, `--scale`, and `--dry-run`.
 - **Test buttons & sticks**:
   ```powershell
   py -3.12 test_inputs.py
   ```
+  Streams live XInput state (supports `-c/--controller`, `--duration`, `--interval`, `--once`, and `--dry-run`).
 - **Benchmark Latency & Polling Rate**:
   ```powershell
   py -3.12 benchmark_latency.py
   ```
-  *(Or double-click [`benchmark-latency.bat`](benchmark-latency.bat))*. Supports **XInput**, **DirectInput**, and **Raw HID** with side-by-side Bluetooth vs. Cable comparison and live Hz monitoring.
+  *(Or double-click [`benchmark-latency.bat`](benchmark-latency.bat))*. Supports **XInput**, **Raw HID**, and **WinMM Joystick** (legacy DirectInput fallback) with side-by-side Bluetooth vs. Cable A/B comparison (`--ab`), live Hz monitor (`--live`), quick non-interactive runs (`--quick --json`), and rumble stress testing (`--rumble-stress`).
 
 ---
 
 ## Quick Start (macOS)
 
-1. Put controller in BOOT mode (`LB + RB` + USB cable).
-2. Flash using the macOS shell script:
+1. Build the macOS Xbox Elite firmware from the official 1.06 beta `.dat`:
+   ```sh
+   ./patch-xbox-full-firmware.sh /path/to/8bitdo-ultimate-2c-wireless_v1.06-beta_model-0x301B.dat
+   ```
+2. Put controller in BOOT mode (`LB + RB` + USB cable).
+3. Flash using the macOS shell script (requires `clang` and `python3`):
    ```sh
    I_UNDERSTAND_BRICK_RISK=1 ./flash-firmware.sh ultimate2c-1.06beta-xbox-full.dat
    ```
-3. Forget and re-pair the controller in macOS System Settings -> Bluetooth.
+4. Forget and re-pair the controller in macOS System Settings -> Bluetooth.
 
 ---
 
@@ -104,7 +115,7 @@ Flashing modified firmware is done entirely at your own risk. The author is not 
 | L3 / R3 (Stick clicks) | **Yes** | **Yes** |
 | D-pad (all 8 directions) | **Yes** | **Yes** |
 | **Wireless Force-Feedback Rumble** | **Yes (Full $2.5\times$ Scaled, 2.55s continuous)** | **Yes (CoreHaptics)** |
-| L4 / R4 Extra Bumpers | Stock DirectInput bits (Standard XInput 16-button profile) | Wire-only (Apple Elite limitation) |
+| L4 / R4 Extra Bumpers | Ignored by standard XInput (16-button profile) | Wire-only (Apple Elite limitation) |
 | USB Wired Mode | **Stock (Untouched)** | **Stock (Untouched)** |
 | 2.4GHz Dongle Radio | **Stock (Untouched)** | **Stock (Untouched)** |
 
