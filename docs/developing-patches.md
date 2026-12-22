@@ -175,6 +175,11 @@ Every patch script here follows the same shape, and future ones should too:
 - pin both the input and the output SHA-256 in the wrapper script so a
   corrupted or wrong file can never be flashed by mistake.
 
+The two current patch scripts (`build_fixed_firmware.py` and
+`patch_ultimate2c_xbox_full.py`) share their common constants, `fw_addr()`,
+`validate_stock_firmware()`, and `update_telink_crc()` helpers via
+[`firmware_patch_common.py`](../firmware_patch_common.py).
+
 ## The experimental loop
 
 1. Edit the patch script.
@@ -184,8 +189,9 @@ Every patch script here follows the same shape, and future ones should too:
    previous build and confirm only intended regions changed.
 4. **BOOT mode:** hold LB + RB while plugging in USB ("8BitDo Boot").
 5. Flash: `I_UNDERSTAND_BRICK_RISK=1 ./flash-firmware.sh <file.dat>`. The
-   script verifies the hash, backs up the current flash to `backups/`, writes
-   and verifies the readback. Keep the backups.
+   script verifies the hash, backs up the current flash to
+   `backups/controller-flash-<timestamp>-<pid>.bin`, writes and verifies the
+   readback. Keep the backups.
 6. Wake the controller (Home). Re-pair rules:
    - Report map, identity, or GATT changes → **forget and re-pair** in
      System Settings, or macOS serves its cached GATT database and you test
@@ -533,12 +539,13 @@ Disassembly of `0x9A04`, `0x9B30`, and `0x9B68`:
   - Telink B80 hardware PWM register setter.
   - Takes `r0 = speed (0..255)` and `r1 = motor_index (0 = Left heavy, 1 = Right light)`.
   - Sets the duty cycle in hardware PWM registers `0x008007A8` (motor 0) and `0x008007A4` (motor 1).
-  - Note: Direct calls to `0x9A04` are rapidly decayed by the main loop routine `0x9AD8`.
+  - Note: Direct calls to `0x9A04` are overwritten every 10 ms by `0x9B68` using `0x8434F7`/`0x8434F8` (`0x9AD8` is PWM hardware init, not a decay routine).
 - **`0x9B30(left_speed, right_speed, duration)`**:
   - The true 8BitDo motor scheduler entry point.
   - Takes `r0 = left (0..255)`, `r1 = right (0..255)`, and `r2 = duration (ticks)`.
-  - Initializes countdown timer in RAM `0x8434F9` and actively arms the background 10ms hardware scheduler tick `0x9B68`.
-  - **The Hold Timer (`r2 = 255`)**: By passing `r2 = 255` (`ffa2`), the motors are held active for **2.55 seconds (2,550ms)** per state change. Sustained in-game rumbles, continuous weapon fire, and engine revs play smoothly without dropouts, while remaining 100% responsive: whenever the game commands `(0, 0)`, the motor stops instantly.
+  - Stores `left`/`right`/`duration` into `0x8434F7`/`0x8434F8`/`0x8434F9` for the 10 ms tick `0x9B68` (passing `r2 = 0` only writes when `0x8434F9 == 0`).
+  - **Infinite Continuous Hold (`r2 = 0`, matching stock 2.4G/USB `0x9768`)**: The current Windows build clears `0x8434F9`, passes `r2 = 0`, gates the BLE main-loop wipe (`0x456C`) to disconnect-only (`0x8436C4 == 0`), and hooks `0x9B7C` (24-byte stub at `0x2500`) so timed buzzes (like the 200 ms connect buzz at `0x40E8`) still zero motors on the `1 → 0` transition.
+  - **TC32 `tnop` Gotcha**: Executed `tnop` on TC32 is **`0x06C0` (`c0 06`)**. Never emit ARM's `0x46C0` (`c0 46`) in executable paths — on TC32 it encodes `tstorerb r0, [r0, #27]` and hard-faults the controller!
 
 ### 4. Post-Mortem: CPU HardFault & Code 43 Recovery
 
@@ -585,7 +592,13 @@ Telink's TC32 core is based on ARM Thumb with slight opcode adjustments:
   and comes back over Bluetooth (first to the previously paired identity).
 - `backups/` in this repo holds full pre-flash images; restoring one uses
   `py -3.12 flash_ultimate2c.py backups/<backup>.bin` on Windows (or
-  `./build/ultimate2c_boot_flash` on macOS) while the controller is in BOOT mode.
+  `./build/ultimate2c_boot_flash backups/<backup>.bin` on macOS) while the
+  controller is in BOOT mode.
+- The macOS flasher (`ultimate2c_boot_flash.c`) defaults to
+  `ultimate2c-1.06beta-xbox-full.dat`, accepts both wrapped `.dat` files
+  (`0x1241C` bytes) and raw `.bin` flash backup dumps (`0x12400` bytes), and
+  verifies the Telink `KNLT` magic, `hsize`, and stored IEEE CRC32 before
+  erasing flash.
 - Version bytes visible in the flasher output live at `0x01017040`.
 
 ## From zero: checklist for a new patch

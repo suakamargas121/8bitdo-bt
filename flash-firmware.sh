@@ -90,7 +90,7 @@ clang -O2 -Wall -Wextra -framework IOKit -framework CoreFoundation \
   -o build/ultimate2c_boot_flash ultimate2c_boot_flash.c
 
 mkdir -p backups
-BACKUP="backups/controller-flash-$(date +%Y%m%d-%H%M%S).bin"
+BACKUP="backups/controller-flash-$(date +%Y%m%d-%H%M%S)-$$.bin"
 echo "backing up current controller flash to $BACKUP ..."
 if ./build/ultimate2c_boot_backup 0x6000 0x12400 "$BACKUP"; then
   BACKUP_SIZE="$(wc -c < "$BACKUP" | tr -d ' ')"

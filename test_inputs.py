@@ -1,6 +1,7 @@
 import argparse
 import ctypes
 from ctypes import wintypes
+import math
 import sys
 import time
 from typing import Optional, Tuple
@@ -89,6 +90,26 @@ def find_controller(preferred: Optional[int], get_state_fn) -> Optional[int]:
     return None
 
 
+def _non_negative_finite_float(raw: str) -> float:
+    try:
+        val = float(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid float value: {raw!r}") from exc
+    if not math.isfinite(val) or val < 0.0:
+        raise argparse.ArgumentTypeError(f"must be a finite number >= 0 (got {raw!r})")
+    return val
+
+
+def _positive_finite_float(raw: str) -> float:
+    try:
+        val = float(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid float value: {raw!r}") from exc
+    if not math.isfinite(val) or val <= 0.0:
+        raise argparse.ArgumentTypeError(f"must be a finite number > 0 (got {raw!r})")
+    return val
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="8BitDo Controller Live Input Test (XInput)",
@@ -102,13 +123,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--duration",
-        type=float,
+        type=_non_negative_finite_float,
         default=0.0,
         help="Optional test duration in seconds (0 = run until Ctrl+C)",
     )
     parser.add_argument(
         "--interval",
-        type=float,
+        type=_positive_finite_float,
         default=15.0,
         help="Polling interval in milliseconds (default: 15.0)",
     )
@@ -188,6 +209,7 @@ def main(argv=None) -> int:
                 if was_disconnected:
                     print(f"\n[+] Controller {connected_idx} reconnected!")
                     was_disconnected = False
+                    last_packet = None
                 if state.dwPacketNumber != last_packet:
                     last_packet = state.dwPacketNumber
                     print(format_state(state))

@@ -2,7 +2,7 @@
 
 This document describes exactly what the firmware patches change in the 8BitDo Ultimate 2C Wireless (`0x301B`, Telink B80 SoC) firmware, why each change exists, and the technical evidence behind each decision.
 
-Two build scripts are provided:
+Two build scripts are provided (sharing constants, `fw_addr`, stock validation, and Telink CRC32 helpers via [`firmware_patch_common.py`](../firmware_patch_common.py)):
 1. [`build_fixed_firmware.py`](../build_fixed_firmware.py) $\rightarrow$ `ultimate2c-xbox-windows-rumble.dat`: Tailored for Windows 11 / 10 native XInput (`xinputhid.sys`) with full force-feedback rumble, $2.5\times$ PWM scaling, and verified stick/trigger axes. Also compatible with macOS and Linux.
 2. [`patch_ultimate2c_xbox_full.py`](../patch_ultimate2c_xbox_full.py) $\rightarrow$ `ultimate2c-1.06beta-xbox-full.dat`: The original macOS Apple Silicon target with Elite V2 identity (`045E:0B22`).
 
@@ -48,13 +48,17 @@ $$\text{file} = \text{fw} - 0x6000 + 0x1C$$
 | 2 | HID Report Map | `0x11414` | 116-byte stock DInput map | 116-byte Xbox Map (Full Input + 5-Usage Output Report 3) |
 | 3 | GATT Map Length | `0x11868` | `0x74` (116) | `0x74` (116, exact in-place fit) |
 | 4 | Input Notify Hook | `0x5B38` | `notify(0x40, 0x1D, sp, 10)` call | `tjl 0x12340` + 4 nops |
-| 5 | Code Cave (Input Remapper) | `0x12340` | All zeros (padding) | 132 bytes of TC32 (axis & button remapper) |
-| 6 | Motor Handler (Rumble) | `0x123C4` | All zeros (padding) | 30 bytes of TC32 ($2.5\times$ PWM scaling + scheduler call) |
-| 7 | Static Report Reference | `0x123E2` | All zeros (padding) | `03 02` (Report ID 3, Type Output) |
-| 8 | Output Attr Length | `0x11820` | `1` byte | `8` bytes |
-| 9 | Output Write Callback | `0x1182C` | `0` (null / no handler) | `0x183A9` (`fw_addr(0x123C4) \| 1`) |
-| 10 | Output Report Reference | `0x11840` | `0x842E14` (unpopulated RAM) | `0x183C6` (points to static `[03 02]`) |
-| 11 | Telink CRC32 | `0x1233C` | `0xE3E9A9C9` (stock) | `0x3B9BDCBC` (recomputed and verified) |
+| 5 | Code Cave (Input Remapper) | `0x12340` | All zeros (padding) | 136 bytes of TC32 (native 16-bit Hall-effect sticks, `~LX`/`~RX`, `wire[16]=0`, literal `0x008433EC`) |
+| 6 | Motor Handler (Rumble) | `0x123C8` | All zeros (padding) | 52 bytes of TC32 (clamped `0..100` → $2.5\times$ PWM scaling, clears `0x8434F9`, calls `0x9B30(l, r, 0)`) |
+| 7 | BLE Disconnect Stop Stub | `0x123FC` | All zeros (padding) | 28 bytes of TC32 (stops motors at `0x456C` only when `0x8436C4 == 0`) |
+| 8 | Static Report Reference | `0x12418` | All zeros (padding) | `03 02` (Report ID 3, Type Output) |
+| 9 | BLE Loop Wipe Hook | `0x456C` | Unconditional `0x9B30(0,0,0)` | `tjl 0x123FC` + 3× TC32 `tnop` (`0x06C0`) |
+| 10 | 10 ms Tick Auto-Stop Hook | `0x9B7C` / `0x2500` | Always leaves motors on at `1→0` | `tjl 0x2500` + 2× `tnop` (`0x06C0`); 24-byte stub zeroes motors on timed `1→0` only |
+| 11 | BLE Slave Latency | `0x4100` | `tmovs r2, #59` (`3b a2`) | `tmovs r2, #0` (`00 a2`, check in on every 7.5 ms anchor) |
+| 12 | Output Attr Length | `0x11820` | `1` byte | `8` bytes |
+| 13 | Output Write Callback | `0x1182C` | `0` (null / no handler) | `0x183AD` (`fw_addr(0x123C8) \| 1`) |
+| 14 | Output Report Reference | `0x11840` | `0x842E14` (unpopulated RAM) | `0x183FC` (points to static `[03 02]`) |
+| 15 | Telink CRC32 | `0x1233C` | `0xE3E9A9C9` (stock) | `0xE873412A` (recomputed and verified) |
 
 ---
 
@@ -167,33 +171,37 @@ To match the exact 2.4G physical power curve, the handler scales Windows `0..100
 $$\text{speed} = (\text{val} \ll 1) + (\text{val} \gg 1) = 2.5 \times \text{val} \quad (\max 250 \approx 98\% \text{ PWM})$$
 
 ```asm
-; Verified 2.4G-Matched Full Power Motor Handler (30 bytes at 0x123C4)
-tpush   {r4, lr}        ; 10 65  Save host r4 & lr
-tadds   r4, r0, #0      ; 04 ec  Save buffer pointer to r4
-
-; Scale Left Motor (0..100 -> 0..250):
-tloadrb r0, [r4, #12]   ; 20 4b  Load Left magnitude (0..100)
-tshftr  r3, r0, #1      ; 43 f8  r3 = r0 >> 1
-tshftl  r0, r0, #1      ; 40 f0  r0 = r0 << 1
-tadds   r0, r0, r3      ; c0 e8  r0 = (r0 << 1) + (r0 >> 1) = 2.5x (max 250)
-
-; Scale Right Motor (0..100 -> 0..250):
-tloadrb r1, [r4, #13]   ; 61 4b  Load Right magnitude (0..100)
-tshftr  r3, r1, #1      ; 4b f8  r3 = r1 >> 1
-tshftl  r1, r1, #1      ; 49 f0  r1 = r1 << 1
-tadds   r1, r1, r3      ; c9 e8  r1 = (r1 << 1) + (r1 >> 1) = 2.5x (max 250)
-
-; Scheduler call:
-tmovs   r2, #255        ; ff a2  r2 = 255 (2.55s continuous hardware timer)
-tjl     0x9B30          ; f7 97 a9 9b  Call 8BitDo motor scheduler (arms 10ms tick 0x9B68)
-
-; Return:
-tmovs   r0, #0          ; 00 a0  Return 0
-tpop    {r4, pc}        ; 10 6d  Return to caller
+; Clamped 2.4G-Matched Continuous Motor Handler (52 bytes at 0x123C8)
+; Clamps left/right to 0..100, scales 2.5x (0..250), clears 0x8434F9, calls 0x9B30(l, r, 0).
+tpush   {r4, lr}
+tadds   r4, r0, #0
+tloadrb r0, [r4, #12]   ; Left magnitude
+tcmp    r0, #100
+tjls    left_ok
+tmovs   r0, #100
+left_ok:
+tshftr  r3, r0, #1
+tshftl  r0, r0, #1
+tadds   r0, r0, r3      ; 2.5x (0..250)
+tloadrb r1, [r4, #13]   ; Right magnitude
+tcmp    r1, #100
+tjls    right_ok
+tmovs   r1, #100
+right_ok:
+tshftr  r3, r1, #1
+tshftl  r1, r1, #1
+tadds   r1, r1, r3      ; 2.5x (0..250)
+tloadr  r3, =0x008434F9 ; Timed-buzz counter
+tmovs   r2, #0
+tstorerb r2, [r3, #0]   ; Override any active timed buzz
+tjl     0x9B30          ; Infinite continuous hold (matches 2.4G/USB at 0x9768)
+tmovs   r0, #0
+tpop    {r4, pc}
 ```
 
-### Continuous Vibration & The Hardware Timer (`r2 = 255`)
-In `0x9B30`, `r2` sets the countdown timer in RAM (`0x8434F9`). The controller's background loop (`0x9B68`) decrements this byte every 10ms until it reaches zero, at which point it cuts motor PWM to 0.
+### True Continuous Vibration (`r2 = 0`, matching stock 2.4G/USB)
+Stock 2.4G/USB XInput (`0x9768`) passes `r2 = 0` to `0x9B30` for infinite continuous rumble until the host sends `(0, 0)`. In BLE mode, stock firmware defeated `r2 = 0` by calling `0x9B30(0, 0, 0)` unconditionally after the BLE loop (`0x456C`) every main-loop iteration.
 
-- **The Limitation of `r2 = 30` (300ms)**: Windows XInput is **state-based** (`XInputSetState`). Over Bluetooth Low Energy, Windows only transmits an Output Report packet when vibration values change—it does *not* pump redundant packets every 10ms. When `r2 = 30` was used, any requested vibration longer than 300ms would abruptly cut off after 0.3s, feeling like intermittent pulses ("in phase") rather than a continuous rumble.
-- **The Zero-Risk Fix (`r2 = 255`)**: We changed the single immediate operand from `0x1E` (30) to `0xFF` (255) (`ffa2`). This expands the hold duration to **2,550ms (2.55 seconds)**—over $8.5\times$ longer. Long in-game rumbles, damage effects, and continuous engine revs play smoothly without dropouts, while remaining 100% responsive: whenever the game commands `(0, 0)`, the motor stops instantly.
+- **BLE Loop Gate (`0x456C` → `0x123FC`)**: Replaces the unconditional wipe with a check against `*(uint8_t *)0x008436C4` (BLE connected flag) so motors are zeroed immediately on disconnect while staying active during continuous game rumble.
+- **Timed-Buzz Auto-Stop (`0x9B7C` → `0x2500`)**: Inside the 10 ms tick (`0x9B68`), when `0x8434F9` transitions `1 → 0`, the hook zeroes `0x8434F7`/`0x8434F8` so timed buzzes (such as the 200 ms connect buzz at `0x40E8`) still stop on schedule. When `0x8434F9` is already `0` (continuous game rumble), motors run indefinitely until `(0, 0)` or disconnect.
+- **TC32 `tnop` note**: TC32's executed `tnop` is **`0x06C0` (`c0 06`)**, not ARM Thumb's `0x46C0` (`c0 46` is `tstorerb r0, [r0, #27]` and only appears in unreachable stock alignment padding).

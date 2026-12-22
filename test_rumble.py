@@ -2,6 +2,7 @@ import argparse
 import atexit
 import ctypes
 from ctypes import wintypes
+import math
 import sys
 import time
 from typing import Optional, Set
@@ -16,6 +17,25 @@ if sys.platform == "win32":
         pass
 
 
+class XINPUT_GAMEPAD(ctypes.Structure):
+    _fields_ = [
+        ("wButtons", wintypes.WORD),
+        ("bLeftTrigger", wintypes.BYTE),
+        ("bRightTrigger", wintypes.BYTE),
+        ("sThumbLX", wintypes.SHORT),
+        ("sThumbLY", wintypes.SHORT),
+        ("sThumbRX", wintypes.SHORT),
+        ("sThumbRY", wintypes.SHORT),
+    ]
+
+
+class XINPUT_STATE(ctypes.Structure):
+    _fields_ = [
+        ("dwPacketNumber", wintypes.DWORD),
+        ("Gamepad", XINPUT_GAMEPAD),
+    ]
+
+
 class XINPUT_VIBRATION(ctypes.Structure):
     _fields_ = [
         ("wLeftMotorSpeed", ctypes.c_ushort),
@@ -28,7 +48,7 @@ _ACTIVE_INDICES: Set[int] = set()
 
 
 def load_xinput():
-    """Load Windows XInput DLL and configure XInputSetState types."""
+    """Load Windows XInput DLL and configure XInputGetState / XInputSetState types."""
     global _LOADED_XINPUT
     if _LOADED_XINPUT is not None:
         return _LOADED_XINPUT
@@ -37,6 +57,9 @@ def load_xinput():
     for dll_name in ("xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll"):
         try:
             dll = ctypes.windll.LoadLibrary(dll_name)
+            get_state = dll.XInputGetState
+            get_state.argtypes = [wintypes.DWORD, ctypes.POINTER(XINPUT_STATE)]
+            get_state.restype = wintypes.DWORD
             set_state = dll.XInputSetState
             set_state.argtypes = [wintypes.DWORD, ctypes.POINTER(XINPUT_VIBRATION)]
             set_state.restype = wintypes.DWORD
@@ -104,11 +127,23 @@ def rumble_continuous(
 
 
 def find_controller(preferred: Optional[int], xinput_dll) -> Optional[int]:
+    """Probe XInput slots non-destructively using XInputGetState."""
+    state = XINPUT_STATE()
     indices = [preferred] if preferred is not None else list(range(4))
     for i in indices:
-        if set_vibration(i, 0, 0, xinput_dll) == 0:
+        if xinput_dll.XInputGetState(int(i), ctypes.byref(state)) == 0:
             return i
     return None
+
+
+def _positive_finite_float(raw: str) -> float:
+    try:
+        val = float(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid float value: {raw!r}") from exc
+    if not math.isfinite(val) or val <= 0.0:
+        raise argparse.ArgumentTypeError(f"must be a finite number > 0 (got {raw!r})")
+    return val
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -124,7 +159,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--scale",
-        type=float,
+        type=_positive_finite_float,
         default=1.0,
         help="Duration scale factor (e.g. 0.5 for faster test, default: 1.0)",
     )
@@ -138,7 +173,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
-    scale = max(0.1, float(args.scale))
+    scale = float(args.scale)
 
     print("=" * 60)
     print(" 8BitDo Ultimate 2C Wireless: XInput Force-Feedback Rumble Test")

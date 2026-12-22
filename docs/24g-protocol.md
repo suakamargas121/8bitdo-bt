@@ -62,7 +62,7 @@ Parsed at `fw+0x0C60` (copied to `0x00843108` / `0x008430F4`) and converted to U
 | `13..14` | 2 | Right Stick Y (u16 LE) | Converted via `0x7FFF - val` (`fw+0x1456`) |
 | `15` | 1 | Left Trigger (LT) | Copied to XInput byte `3` (`fw+0x148A`) |
 | `16` | 1 | Right Trigger (RT) | Copied to XInput byte `4` (`fw+0x148A`) |
-| `17` | 1 | Reserved / status | Included in checksum (`0..16`, check `17` bytes) |
+| `17` | 1 | Reserved / status | Excluded from checksum (`sum(pkt[0..16])` sums 17 bytes at indices `0..16`, `fw+0x0c70` loops `r3 < 0x11`) |
 | `18..19` | 2 | Checksum (u16 LE) | `sum(pkt[0..16]) == u16_le(pkt[18..19])` (`fw+0x0C70`–`0x0C80`) |
 
 *(Note: when `pkt[0] == 0x8E`, `rx_buf[0x17]` and `rx_buf[0x18]` are also read at `fw+0x0CB8`.)*

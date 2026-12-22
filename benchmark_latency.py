@@ -56,7 +56,7 @@ def _enable_windows_ansi() -> bool:
         return False
 
 
-USE_COLOR = _enable_windows_ansi()
+USE_COLOR = False
 
 
 def _c(code: str, text: str) -> str:
@@ -456,10 +456,8 @@ class RawHIDBackend(ControllerBackend):
                 coalesced=extra,
                 state_changes=changes,
             )
-        except OSError:
+        except (OSError, ValueError):
             return PollResult(0, time.perf_counter(), disconnected=True)
-        except Exception:
-            return PollResult(0, time.perf_counter())
 
     def close(self) -> None:
         if self._dev:
@@ -541,6 +539,9 @@ def auto_select_backend(
     backend_index: Optional[int] = None,
 ) -> Optional[ControllerBackend]:
     """Auto-detect the best available backend matching optional transport/filter constraints."""
+    if backend_index is not None and backend_index < 0:
+        return None
+
     backends = enumerate_available_backends()
     if not backends:
         return None
@@ -551,9 +552,12 @@ def auto_select_backend(
         kind = "winmm" if backend_filter in ("dinput", "winmm") else backend_filter
         filtered = [b for b in backends if b.backend_kind == kind]
         if backend_index is not None:
-            for b in filtered:
-                if getattr(b, "index", None) == backend_index and _try_open_close(b):
-                    return b
+            indexed = [b for b in filtered if hasattr(b, "index")]
+            if indexed:
+                for b in indexed:
+                    if b.index == backend_index and _try_open_close(b):
+                        return b
+                return None
             if 0 <= backend_index < len(filtered) and _try_open_close(filtered[backend_index]):
                 return filtered[backend_index]
             return None
@@ -565,6 +569,17 @@ def auto_select_backend(
                 return b
         return None
 
+    has_xinput = any(isinstance(b, XInputBackend) for b in backends)
+
+    def _is_windows_xbox_ble_rawhid(b: ControllerBackend) -> bool:
+        return (
+            sys.platform == "win32"
+            and isinstance(b, RawHIDBackend)
+            and b.transport == "bluetooth"
+            and getattr(b, "vid", 0) == 0x045E
+            and getattr(b, "pid", 0) in (0x0B13, 0x0B22)
+        )
+
     def _rawhid_candidates(target_transport: Optional[str]) -> List[ControllerBackend]:
         cands = []
         for b in backends:
@@ -573,6 +588,9 @@ def auto_select_backend(
             if b.unique_key in exclude:
                 continue
             if target_transport and b.transport != target_transport:
+                continue
+            # On Windows, xinputhid.sys owns Xbox BLE (045E:0B13/0B22) so hidapi yields 0 reports.
+            if has_xinput and _is_windows_xbox_ble_rawhid(b):
                 continue
             cands.append(b)
         # Prefer 8BitDo / VID 0x2DC8 first
@@ -742,8 +760,11 @@ class BenchmarkStats:
             self.coalesced_rate = (coalesced_packets / total_reports * 100.0) if total_reports > 0 else 0.0
             self.drop_rate = self.coalesced_rate
 
-            # Detect BLE dual-packet burst cadence so healthy BLE isn't penalized as jitter/drops
-            self.is_dual_packet_cadence, event_intervals = _collapse_ble_bursts(self.intervals_ms)
+            # Detect BLE dual-packet burst cadence only on Bluetooth so USB/2.4G stutter is never masked
+            if self.transport == "bluetooth":
+                self.is_dual_packet_cadence, event_intervals = _collapse_ble_bursts(self.intervals_ms)
+            else:
+                self.is_dual_packet_cadence, event_intervals = False, self.intervals_ms
             if self.is_dual_packet_cadence:
                 ev_sorted = sorted(event_intervals)
                 self.event_mean_ms = sum(ev_sorted) / len(ev_sorted)
@@ -813,12 +834,24 @@ class BenchmarkStats:
 # =====================================================================
 # Session Runner (Adaptive Micro-Poll + Post-Read Timestamping)
 # =====================================================================
-def _adaptive_wait(last_time: Optional[float], now: float, typical_ms: float) -> None:
+def _cadence_quantiles(window: Deque[float]) -> Tuple[float, float]:
+    """Return (p25_ms, p75_ms) cadence guide from recent inter-packet intervals."""
+    s = sorted(window)
+    return percentile(s, 25.0), percentile(s, 75.0)
+
+
+def _adaptive_wait(
+    last_time: Optional[float],
+    now: float,
+    typical_ms: float,
+    p75_ms: Optional[float] = None,
+) -> None:
     """
     Hybrid sleep + SwitchToThread spin-yield:
     - Sleeps ~0.5ms when idle or well before next expected slow packet (BLE/125Hz).
-    - Spins via SwitchToThread near expected packet arrival, during BLE burst windows,
-      and continuously on high-rate (<= 2.5ms) USB links.
+    - For bimodal BLE dual-packet cadence (p25 < 2.0ms, p75 >= 5.0ms), yields tightly
+      during the burst window and near expected arrival, while sleeping during the long gap.
+    - Spins via SwitchToThread near expected packet arrival and on high-rate (<= 2.5ms) USB links.
     """
     if last_time is None:
         time.sleep(0.0005)
@@ -830,6 +863,10 @@ def _adaptive_wait(last_time: Optional[float], now: float, typical_ms: float) ->
     if typical_ms > 2.5:
         if 1.5 <= since_pkt_ms < (typical_ms - 1.5):
             time.sleep(0.0001)
+            return
+    elif p75_ms is not None and typical_ms < 2.0 and p75_ms >= 5.0:
+        if 2.0 <= since_pkt_ms < (p75_ms - 2.0):
+            time.sleep(0.0005)
             return
     _yield_cpu()
 
@@ -874,13 +911,14 @@ def run_benchmark_session(
     idle_gaps = 0
     last_time: Optional[float] = None
     typical_ms = 1.0
+    p75_ms: Optional[float] = None
     disconnected = False
 
     start_time = time.perf_counter()
-    next_ui_update = start_time
-    next_rumble_refresh = start_time
     ui_interval = 0.15
     rumble_interval = 0.25
+    next_ui_update = start_time
+    next_rumble_refresh = start_time + rumble_interval
 
     try:
         if rumble_pct > 0 and backend.supports_rumble():
@@ -909,9 +947,8 @@ def run_benchmark_session(
                         intervals_ms.append(dt_ms)
                         recent_window.append(dt_ms)
                         if len(recent_window) >= 8:
-                            # Use 25th percentile as cadence guide so dual-packet or occasional jitter doesn't over-sleep
-                            s = sorted(recent_window)
-                            typical_ms = s[len(s) // 4]
+                            # Track p25/p75 so dual-packet BLE yields in bursts and sleeps in long gaps
+                            typical_ms, p75_ms = _cadence_quantiles(recent_window)
                     else:
                         idle_gaps += 1
                 last_time = now
@@ -946,7 +983,7 @@ def run_benchmark_session(
                     print(f"\r  [{bar}] {elapsed_ui:4.1f}s/{duration_sec:4.1f}s {stats_str}{clear_tail}", end="", flush=True)
                     next_ui_update = now + ui_interval
 
-            _adaptive_wait(last_time, now, typical_ms)
+            _adaptive_wait(last_time, now, typical_ms, p75_ms)
 
     except KeyboardInterrupt:
         if not quiet:
@@ -1049,26 +1086,39 @@ def print_comparison_table(
     second_label: str = "USB-C Cable",
     header_title: str = "8BitDo Ultimate 2C: BLUETOOTH vs. USB CABLE COMPARISON",
 ) -> None:
-    print("\n" + "╔" + "═" * 72 + "╗")
-    print("║" + f" {header_title} ".center(72) + "║")
-    print("╠" + "═" * 28 + "╦" + "═" * 21 + "╦" + "═" * 21 + "╣")
-    print(f"║ {'Metric':<26} ║ {first_label:^19} ║ {second_label:^19} ║")
-    print("╠" + "═" * 28 + "╬" + "═" * 21 + "╬" + "═" * 21 + "╣")
+    rows = [
+        ("Average Polling Rate", f"{first_stats.avg_hz:5.1f} Hz", f"{second_stats.avg_hz:5.1f} Hz"),
+        ("Effective Report Rate", f"{first_stats.effective_hz:5.1f} Hz", f"{second_stats.effective_hz:5.1f} Hz"),
+        ("Peak Polling Rate", f"{first_stats.max_hz:5.1f} Hz", f"{second_stats.max_hz:5.1f} Hz"),
+        ("Average Interval", f"{first_stats.mean_ms:5.2f} ms", f"{second_stats.mean_ms:5.2f} ms"),
+        ("Median Interval (p50)", f"{first_stats.median_ms:5.2f} ms", f"{second_stats.median_ms:5.2f} ms"),
+        ("99th Percentile Latency", f"{first_stats.p99_ms:5.2f} ms", f"{second_stats.p99_ms:5.2f} ms"),
+        ("Worst Spike (Max)", f"{first_stats.max_ms:5.2f} ms", f"{second_stats.max_ms:5.2f} ms"),
+        ("Jitter (σ standard dev)", f"±{first_stats.jitter_ms:4.2f} ms", f"±{second_stats.jitter_ms:4.2f} ms"),
+        ("Stability Score", f"{first_stats.stability_score:4.1f}/100", f"{second_stats.stability_score:4.1f}/100"),
+    ]
+    metric_w = max(26, len("Metric"), *(len(r[0]) for r in rows))
+    col1_w = max(19, len(first_label), *(len(r[1]) for r in rows))
+    col2_w = max(19, len(second_label), *(len(r[2]) for r in rows))
 
-    def row(name: str, a_val: str, b_val: str) -> None:
-        print(f"║ {name:<26} ║ {a_val:^19} ║ {b_val:^19} ║")
+    inner_w = metric_w + col1_w + col2_w + 8
+    min_inner_w = len(header_title) + 2
+    if inner_w < min_inner_w:
+        extra = min_inner_w - inner_w
+        add1 = extra // 2
+        add2 = extra - add1
+        col1_w += add1
+        col2_w += add2
+        inner_w = metric_w + col1_w + col2_w + 8
 
-    row("Average Polling Rate", f"{first_stats.avg_hz:5.1f} Hz", f"{second_stats.avg_hz:5.1f} Hz")
-    row("Effective Report Rate", f"{first_stats.effective_hz:5.1f} Hz", f"{second_stats.effective_hz:5.1f} Hz")
-    row("Peak Polling Rate", f"{first_stats.max_hz:5.1f} Hz", f"{second_stats.max_hz:5.1f} Hz")
-    row("Average Interval", f"{first_stats.mean_ms:5.2f} ms", f"{second_stats.mean_ms:5.2f} ms")
-    row("Median Interval (p50)", f"{first_stats.median_ms:5.2f} ms", f"{second_stats.median_ms:5.2f} ms")
-    row("99th Percentile Latency", f"{first_stats.p99_ms:5.2f} ms", f"{second_stats.p99_ms:5.2f} ms")
-    row("Worst Spike (Max)", f"{first_stats.max_ms:5.2f} ms", f"{second_stats.max_ms:5.2f} ms")
-    row("Jitter (σ standard dev)", f"±{first_stats.jitter_ms:4.2f} ms", f"±{second_stats.jitter_ms:4.2f} ms")
-    row("Stability Score", f"{first_stats.stability_score:4.1f}/100", f"{second_stats.stability_score:4.1f}/100")
-
-    print("╚" + "═" * 28 + "╩" + "═" * 21 + "╩" + "═" * 21 + "╝")
+    print("\n" + "╔" + "═" * inner_w + "╗")
+    print("║" + f" {header_title} ".center(inner_w) + "║")
+    print("╠" + "═" * (metric_w + 2) + "╦" + "═" * (col1_w + 2) + "╦" + "═" * (col2_w + 2) + "╣")
+    print(f"║ {'Metric':<{metric_w}} ║ {first_label:^{col1_w}} ║ {second_label:^{col2_w}} ║")
+    print("╠" + "═" * (metric_w + 2) + "╬" + "═" * (col1_w + 2) + "╬" + "═" * (col2_w + 2) + "╣")
+    for name, a_val, b_val in rows:
+        print(f"║ {name:<{metric_w}} ║ {a_val:^{col1_w}} ║ {b_val:^{col2_w}} ║")
+    print("╚" + "═" * (metric_w + 2) + "╩" + "═" * (col1_w + 2) + "╩" + "═" * (col2_w + 2) + "╝")
 
     print(f"\n{_c('\033[1;36m', '[Detailed Analysis & Findings]')}")
     if first_stats.count == 0 or second_stats.count == 0:
@@ -1105,7 +1155,11 @@ def guided_ab_comparison(duration_sec: float = 10.0) -> None:
 
     print(_c("\033[1;33m", "[STEP 1 of 2: BLUETOOTH BENCHMARK]"))
     print("Ensure the controller is connected via BLUETOOTH (no USB cable plugged in yet).")
-    input("Press ENTER when ready to start Bluetooth benchmark...")
+    try:
+        input("Press ENTER when ready to start Bluetooth benchmark...")
+    except (KeyboardInterrupt, EOFError):
+        print(_c("\033[93m", "\n[!] A/B comparison cancelled."))
+        return
 
     bt_backend = wait_for_backend("Detecting Bluetooth controller...", prefer_transport="bluetooth")
     pre_step2_backends = enumerate_available_backends()
@@ -1123,7 +1177,11 @@ def guided_ab_comparison(duration_sec: float = 10.0) -> None:
 
     print(_c("\033[1;33m", "\n[STEP 2 of 2: USB CABLE BENCHMARK]"))
     print("Now PLUG IN the USB-C CABLE to your PC (Bluetooth RawHID interfaces will be ignored).")
-    input("Press ENTER when the USB cable is plugged in...")
+    try:
+        input("Press ENTER when the USB cable is plugged in...")
+    except (KeyboardInterrupt, EOFError):
+        print(_c("\033[93m", "\n[!] USB phase cancelled; skipping comparison."))
+        return
 
     print("Re-scanning for USB Wired controller...")
     time.sleep(1.0)
@@ -1161,8 +1219,13 @@ def run_rumble_stress_test(
     if not backend.supports_rumble():
         print(_c("\033[93m", f"[!] {backend.name} does not support XInput rumble; trying XInput backend..."))
         xi = auto_select_backend(backend_filter="xinput")
-        if xi:
+        if xi and xi.supports_rumble():
             backend = xi
+        else:
+            raise RuntimeError(
+                f"No rumble-capable backend available ('{backend.name}' does not support rumble "
+                "and no XInput controller with rumble support was found)."
+            )
 
     print("\n" + "=" * 65)
     print(f" RUMBLE STRESS TEST (0% Baseline vs. {rumble_pct}% Vibration) ")
@@ -1199,6 +1262,7 @@ def live_monitor(backend: ControllerBackend) -> None:
     window: Deque[float] = deque(maxlen=40)
     last_t: Optional[float] = None
     typical_ms = 1.0
+    p75_ms: Optional[float] = None
     next_ui = time.perf_counter()
 
     try:
@@ -1214,8 +1278,7 @@ def live_monitor(backend: ControllerBackend) -> None:
                     if dt < 200.0:
                         window.append(dt)
                         if len(window) >= 8:
-                            s = sorted(window)
-                            typical_ms = s[len(s) // 4]
+                            typical_ms, p75_ms = _cadence_quantiles(window)
                 last_t = now
 
             if now >= next_ui and len(window) >= 5:
@@ -1236,14 +1299,14 @@ def live_monitor(backend: ControllerBackend) -> None:
                 )
                 next_ui = now + 0.08
 
-            _adaptive_wait(last_t, now, typical_ms)
+            _adaptive_wait(last_t, now, typical_ms, p75_ms)
     except KeyboardInterrupt:
         print("\n[+] Exited live monitor.")
     finally:
         backend.close()
 
 
-def select_backend_menu() -> ControllerBackend:
+def select_backend_menu() -> Optional[ControllerBackend]:
     backends = enumerate_available_backends()
     print("\nAvailable Controller Backends:")
     if not backends:
@@ -1255,7 +1318,11 @@ def select_backend_menu() -> ControllerBackend:
 
     print(f"  {_c('\033[1m', '[A]')} {_c('\033[1;36m', 'Auto-Detect Recommended Backend')}")
 
-    choice = input(f"\nSelect backend [1-{len(backends)}, A]: ").strip()
+    try:
+        choice = input(f"\nSelect backend [1-{len(backends)}, A]: ").strip()
+    except (KeyboardInterrupt, EOFError):
+        print(_c("\033[93m", "\n[!] Backend selection cancelled."))
+        return None
     if choice.isdigit() and 1 <= int(choice) <= len(backends):
         return backends[int(choice) - 1]
 
@@ -1297,6 +1364,20 @@ def run_dry_run_self_test() -> int:
     assert ble_stats.is_dual_packet_cadence, "Failed to detect BLE dual-packet cadence"
     assert ble_stats.stability_score >= 90.0, f"BLE dual-packet falsely penalized: {ble_stats.stability_score}"
 
+    # 3b. Stuttering USB/2.4G must NOT be misclassified as BLE dual-packet cadence
+    usb_stutter_stats = BenchmarkStats(
+        [1.0, 15.0] * 100,
+        coalesced_packets=0,
+        total_packets=201,
+        duration_sec=1.6,
+        backend_name="DryRun-USB-Stutter",
+        transport="usb",
+        measurement_mode="hardware_transport",
+        state_changes=201,
+    )
+    assert not usb_stutter_stats.is_dual_packet_cadence, "USB stutter falsely treated as BLE dual-packet"
+    assert usb_stutter_stats.stability_score < 85.0, f"USB stutter score too high: {usb_stutter_stats.stability_score}"
+
     # 4. USB 1000Hz rock-solid baseline
     usb_stats = BenchmarkStats(
         [1.0] * 500,
@@ -1322,6 +1403,66 @@ def run_dry_run_self_test() -> int:
     assert xi.backend_kind == "xinput"
     assert DirectInputBackend(0).backend_kind == "winmm"
 
+    # 7. No redundant double set_rumble() call at t=0
+    class _FakeRumbleBackend(ControllerBackend):
+        name = "FakeRumble"
+        backend_kind = "xinput"
+        transport = "xinput"
+        measurement_mode = "os_state_change"
+
+        def __init__(self):
+            self.calls = 0
+            self.rumble_calls: List[int] = []
+
+        def open(self) -> bool:
+            return True
+
+        def supports_rumble(self) -> bool:
+            return True
+
+        def set_rumble(self, pct: int) -> None:
+            self.rumble_calls.append(pct)
+
+        def poll_batch(self) -> PollResult:
+            self.calls += 1
+            now = time.perf_counter()
+            if self.calls == 1:
+                return PollResult(1, now, state_changes=1)
+            return PollResult(0, now, disconnected=True)
+
+    fake_rumble = _FakeRumbleBackend()
+    run_benchmark_session(fake_rumble, duration_sec=0.5, label="DryRun-Rumble", rumble_pct=60, quiet=True)
+    assert [p for p in fake_rumble.rumble_calls if p > 0] == [60], (
+        f"Expected single initial rumble call, got {fake_rumble.rumble_calls}"
+    )
+
+    # 8. Exact --backend-index matching for indexed backends (no silent slot fallback)
+    class _StubXInput(XInputBackend):
+        def open(self) -> bool:
+            return True
+
+        def close(self) -> None:
+            pass
+
+    orig_enum = globals()["enumerate_available_backends"]
+    try:
+        globals()["enumerate_available_backends"] = lambda: [_StubXInput(0), _StubXInput(2)]
+        assert auto_select_backend(backend_filter="xinput", backend_index=1) is None, "Fallback to wrong XInput slot"
+        assert auto_select_backend(backend_filter="xinput", backend_index=-1) is None, "Negative backend_index accepted"
+        matched = auto_select_backend(backend_filter="xinput", backend_index=2)
+        assert matched is not None and matched.index == 2, "Failed exact XInput index match"
+    finally:
+        globals()["enumerate_available_backends"] = orig_enum
+
+    # 9. RawHIDBackend treats ValueError on read as disconnected=True
+    class _ClosedDev:
+        def read(self, _size: int):
+            raise ValueError("HID device is closed")
+
+    hid_stub = RawHIDBackend(b"dummy")
+    hid_stub._dev = _ClosedDev()
+    assert hid_stub.poll_batch().disconnected is True, "RawHID ValueError did not set disconnected=True"
+
     print("[+] All synthetic self-tests passed!")
     return 0
 
@@ -1329,6 +1470,36 @@ def run_dry_run_self_test() -> int:
 # =====================================================================
 # CLI & Interactive Entry Point
 # =====================================================================
+def _positive_finite_float(raw: str) -> float:
+    try:
+        val = float(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid float value: {raw!r}") from exc
+    if not math.isfinite(val) or val <= 0.0:
+        raise argparse.ArgumentTypeError(f"must be a finite number > 0 (got {raw!r})")
+    return val
+
+
+def _non_negative_int(raw: str) -> int:
+    try:
+        val = int(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid int value: {raw!r}") from exc
+    if val < 0:
+        raise argparse.ArgumentTypeError(f"must be >= 0 (got {val})")
+    return val
+
+
+def _rumble_pct_int(raw: str) -> int:
+    try:
+        val = int(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid int value: {raw!r}") from exc
+    if not (0 <= val <= 100):
+        raise argparse.ArgumentTypeError(f"must be between 0 and 100 (got {val})")
+    return val
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="8BitDo Ultimate 2C Wireless: Multi-Backend Latency & Polling Benchmark",
@@ -1347,15 +1518,15 @@ def build_parser() -> argparse.ArgumentParser:
         default="auto",
         help="Controller backend to use (default: auto)",
     )
-    parser.add_argument("--backend-index", type=int, default=None, help="Specific backend index (0..N)")
+    parser.add_argument("--backend-index", type=_non_negative_int, default=None, help="Specific backend index (0..N)")
     parser.add_argument(
         "--transport",
         choices=["any", "bluetooth", "usb"],
         default="any",
         help="Preferred transport filter when auto-selecting Raw HID",
     )
-    parser.add_argument("--duration", type=float, default=10.0, help="Benchmark duration in seconds (default: 10.0)")
-    parser.add_argument("--rumble", type=int, default=0, help="Rumble intensity 0-100%% during --quick (or stress %% for --rumble-stress)")
+    parser.add_argument("--duration", type=_positive_finite_float, default=10.0, help="Benchmark duration in seconds (default: 10.0)")
+    parser.add_argument("--rumble", type=_rumble_pct_int, default=None, help="Rumble intensity 0-100%% during --quick (1-100%% for --rumble-stress, default 75%%)")
     parser.add_argument("--json", action="store_true", help="Output benchmark results as JSON (for --quick / --list)")
     parser.add_argument("--no-color", action="store_true", help="Disable ANSI color escape sequences")
     return parser
@@ -1406,10 +1577,15 @@ def interactive_menu() -> None:
         elif choice == "4":
             if not current_backend:
                 current_backend = auto_select_backend(backend_filter="xinput") or auto_select_backend() or wait_for_backend()
-            run_rumble_stress_test(current_backend)
+            try:
+                run_rumble_stress_test(current_backend)
+            except RuntimeError as exc:
+                print(_c("\033[91m", f"[-] {exc}"))
         elif choice == "5":
-            current_backend = select_backend_menu()
-            print(_c("\033[92m", f"[+] Selected: {current_backend.name}"))
+            selected = select_backend_menu()
+            if selected is not None:
+                current_backend = selected
+                print(_c("\033[92m", f"[+] Selected: {current_backend.name}"))
         elif choice == "0" or choice.lower() == "q":
             break
         else:
@@ -1421,8 +1597,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    if args.no_color:
+    if args.json and not (args.quick or args.list):
+        parser.error("--json is only supported with --quick or --list.")
+
+    if args.rumble_stress and args.rumble == 0:
+        parser.error("--rumble must be between 1 and 100 for --rumble-stress (got 0).")
+
+    if args.no_color or not sys.stdout.isatty():
         USE_COLOR = False
+    else:
+        USE_COLOR = _enable_windows_ansi()
 
     try:
         if args.dry_run:
@@ -1456,11 +1640,12 @@ def main(argv: Optional[List[str]] = None) -> int:
             if not backend:
                 print(_c("\033[91m", "[-] No matching active controller backend found."))
                 return 1
+            rumble_pct = 0 if args.rumble is None else args.rumble
             stats = run_benchmark_session(
                 backend,
                 duration_sec=args.duration,
                 label=f"Quick {args.duration:.1f}s Benchmark",
-                rumble_pct=args.rumble,
+                rumble_pct=rumble_pct,
                 quiet=args.json,
             )
             if args.json:
@@ -1470,12 +1655,16 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 0
 
         if args.rumble_stress:
-            rumble_pct = args.rumble if args.rumble > 0 else 75
+            rumble_pct = 75 if args.rumble is None else args.rumble
             backend = _resolve_cli_backend(args)
             if not backend:
                 print(_c("\033[91m", "[-] No matching active controller backend found."))
                 return 1
-            run_rumble_stress_test(backend, duration_sec=args.duration, rumble_pct=rumble_pct)
+            try:
+                run_rumble_stress_test(backend, duration_sec=args.duration, rumble_pct=rumble_pct)
+            except RuntimeError as exc:
+                print(_c("\033[91m", f"[-] {exc}"), file=sys.stderr)
+                return 1
             return 0
 
         if args.live:

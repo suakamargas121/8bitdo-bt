@@ -23,6 +23,7 @@ import sys
 import time
 import zlib
 from pathlib import Path
+from typing import Optional
 
 try:
     import hid
@@ -58,8 +59,11 @@ DEFAULT_FLASH_ADDR = 0x6000
 DEFAULT_FLASH_LEN = 0x12400                         # 74,752 bytes
 
 KNOWN_FIRMWARE_SHA256 = {
+    "184be1a3bcaee2e2b84a1cd52153a1a99644f505cfa0603b6c8c831a9d065a2a": (
+        "Windows 11 Native XInput + Continuous Rumble + 16-bit Sticks + Latency 0 (ultimate2c-xbox-windows-rumble.dat)"
+    ),
     "d4d2d7f7209487623a2b28cdbbd8e15a4506a2256065cff1b357d780969d15ef": (
-        "Windows 11 Native XInput + 2.4G Rumble (ultimate2c-xbox-windows-rumble.dat)"
+        "Windows 11 Native XInput Legacy v1 (8-bit sticks, 2.55s hold)"
     ),
     "18e2c710def1832177b17dbade1f81b9f2aa8c11bf7e5ce71567d0e6d05f34c1": (
         "macOS Xbox Elite BLE Full (ultimate2c-1.06beta-xbox-full.dat)"
@@ -173,6 +177,8 @@ class Ultimate2cBootDevice:
         payload: bytes | bytearray | memoryview = b"",
         wait_response: bool = True,
         timeout_ms: int = 2000,
+        expected_cmd: Optional[int] = None,
+        expected_param: Optional[int] = None,
     ) -> bytes:
         """Send a 65-byte Output Report (0x00 hidapi report ID + 0x05 prefix + 63 bytes) and read response."""
         report = self._tx_buf
@@ -199,7 +205,7 @@ class Ultimate2cBootDevice:
         if not wait_response:
             return b""
 
-        # Read response report (block cleanly in hid_read_timeout until packet arrives)
+        # Read response report (block cleanly in hid_read_timeout until matching packet arrives)
         deadline = time.monotonic() + (timeout_ms / 1000.0)
         while True:
             remaining_ms = int((deadline - time.monotonic()) * 1000.0)
@@ -214,6 +220,12 @@ class Ultimate2cBootDevice:
             if resp:
                 resp_bytes = bytes(resp)
                 if len(resp_bytes) >= BOOT_PAYLOAD_OFFSET:
+                    if expected_cmd is not None or expected_param is not None:
+                        resp_cmd, resp_param = struct.unpack_from("<HH", resp_bytes, 2)
+                        if (expected_cmd is not None and resp_cmd != expected_cmd) or (
+                            expected_param is not None and resp_param != expected_param
+                        ):
+                            continue
                     return resp_bytes
             elif time.monotonic() - t0 < 0.0005:
                 time.sleep(0.001)
@@ -228,12 +240,32 @@ class Ultimate2cBootDevice:
         if resp_cmd != 0 or resp_param != expected_param:
             raise RuntimeError(f"{label} unexpected ack: cmd={resp_cmd} param={resp_param}")
 
+    @staticmethod
+    def _validate_flash_range(address: int, length: int) -> None:
+        if length <= 0:
+            raise ValueError(f"Invalid flash length: {length} (must be > 0)")
+        if address < 0:
+            raise ValueError(f"Invalid flash address: {address} (must be >= 0)")
+        if address + length > 0x100000000:
+            raise ValueError(
+                f"Flash range out of bounds: 0x{address:x} + 0x{length:x} > 0x100000000"
+            )
+
     def identify(self) -> int:
         """Command 8: returns controller model PID (0x301B)."""
         last_err = None
         for attempt in range(3):
             try:
-                resp = self.send_boot_command(cmd=8, cmd_params=0, length=4, total_len=4, offset=0)
+                resp = self.send_boot_command(
+                    cmd=8,
+                    cmd_params=0,
+                    length=4,
+                    total_len=4,
+                    offset=0,
+                    expected_cmd=0,
+                    expected_param=8,
+                )
+                self._expect_ack(resp, 8, "identify")
                 if len(resp) < BOOT_PAYLOAD_OFFSET + 2:
                     raise RuntimeError(f"identify response too short: {len(resp)} bytes")
                 return struct.unpack_from("<H", resp, BOOT_PAYLOAD_OFFSET)[0]
@@ -261,7 +293,13 @@ class Ultimate2cBootDevice:
         for attempt in range(3):
             try:
                 resp = self.send_boot_command(
-                    cmd=5, cmd_params=0, length=length, total_len=length, offset=address
+                    cmd=5,
+                    cmd_params=0,
+                    length=length,
+                    total_len=length,
+                    offset=address,
+                    expected_cmd=0,
+                    expected_param=5,
                 )
                 self._expect_ack(resp, 5, f"read at 0x{address:x}")
                 if len(resp) < BOOT_PAYLOAD_OFFSET + length:
@@ -286,6 +324,8 @@ class Ultimate2cBootDevice:
             total_len=length,
             offset=address,
             timeout_ms=10000,
+            expected_cmd=0,
+            expected_param=4,
         )
         self._expect_ack(resp, 4, "erase")
 
@@ -302,6 +342,8 @@ class Ultimate2cBootDevice:
                     total_len=total_len,
                     offset=address,
                     payload=chunk,
+                    expected_cmd=0,
+                    expected_param=3,
                 )
                 self._expect_ack(resp, 3, f"write chunk at 0x{address:x}")
                 return
@@ -318,6 +360,7 @@ class Ultimate2cBootDevice:
 
     def dump_flash(self, address: int, length: int, progress_cb=None) -> bytes:
         """Read flash memory sequentially in 46-byte chunks."""
+        self._validate_flash_range(address, length)
         data = bytearray(length)
         done = 0
         while done < length:
@@ -332,6 +375,7 @@ class Ultimate2cBootDevice:
     def write_flash(self, address: int, payload: bytes, progress_cb=None):
         """Erase and write flash memory sequentially."""
         total_len = len(payload)
+        self._validate_flash_range(address, total_len)
         view = memoryview(payload)
         self.boot_erase(address, total_len)
 
@@ -346,6 +390,7 @@ class Ultimate2cBootDevice:
     def verify_flash(self, address: int, expected: bytes, progress_cb=None):
         """Read back and verify byte-for-byte."""
         total_len = len(expected)
+        self._validate_flash_range(address, total_len)
         view = memoryview(expected)
         done = 0
         while done < total_len:
@@ -446,19 +491,20 @@ def main():
         default=DEFAULT_FIRMWARE_NAME,
         help="Path to .dat firmware or .bin flash dump to write.",
     )
-    parser.add_argument(
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument(
         "--backup",
         metavar="FILE",
         nargs="?",
         const="",
         help="Backup current controller flash and exit without flashing.",
     )
-    parser.add_argument(
+    mode_group.add_argument(
         "--info",
         action="store_true",
         help="Detect device in BOOT mode and display info without modifying flash.",
     )
-    parser.add_argument(
+    mode_group.add_argument(
         "--verify-only",
         action="store_true",
         help="Read back controller flash and verify against firmware without writing.",
