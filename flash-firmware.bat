@@ -41,10 +41,11 @@ if not defined PY_CMD (
 )
 
 if not defined HAS_HID (
-    echo [*] Installing required 'hidapi' package using %PY_CMD%...
-    %PY_CMD% -m pip install hidapi
+    echo [*] Installing pinned dependencies from requirements.txt using %PY_CMD%...
+    %PY_CMD% -m pip install -r "%~dp0requirements.txt"
     if errorlevel 1 (
-        echo [!] ERROR: Failed to install hidapi.
+        echo [!] ERROR: Failed to install dependencies. Run manually:
+        echo     %PY_CMD% -m pip install -r "%~dp0requirements.txt"
         if /i not "%NO_PAUSE%"=="1" pause
         exit /b 1
     )

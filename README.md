@@ -35,6 +35,8 @@ Flashing modified firmware is done entirely at your own risk. The author is not 
 
 This mod presents Microsoft's Xbox Wireless Controller VID/PID (`045E:0B13`) for driver compatibility; it is an unofficial hobby project and is not affiliated with 8BitDo or Microsoft.
 
+**License:** No license is granted (all rights reserved).
+
 ---
 
 ## Requirements
@@ -66,7 +68,7 @@ Constants, address conversion, stock validation, and Telink CRC32 helpers live i
 1. In Windows Settings -> **Bluetooth & devices**:
    - If previously paired, click `...` on the controller -> **Remove device** (clears cached descriptors).
 2. Hold the pairing button on top of the controller until the indicator blinks rapidly.
-3. Click **Add device** -> **Bluetooth** -> select **Xbox Wireless Controller**.
+3. Click **Add device** -> **Bluetooth** -> select **`8BitDo Ultimate 2C Wireless`** *(the GAP/advertising name is not patched; PnP ID `045E:0B13` binds it to Windows `xinputhid.sys`)*.
 
 ### 4. Verify Inputs and Rumble
 - **Test vibration**:

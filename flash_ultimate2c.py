@@ -702,7 +702,8 @@ def main():
         print("      Bluetooth & devices -> select your controller and click 'Remove'.")
         print("   2. Turn on the controller, press the Bluetooth pair button,")
         print("      and pair with your PC.")
-        print("   3. It will now connect as an official Xbox Controller with native XInput!")
+        print("   3. It will appear as '8BitDo Ultimate 2C Wireless' (GAP name is unchanged)")
+        print("      and bind to xinputhid.sys via PnP ID 045E:0B13.")
         print("=" * 66)
 
     finally:

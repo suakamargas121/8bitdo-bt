@@ -32,6 +32,13 @@ EXPECTED_INPUT_SHA256 = "11c8d195d3ca76da24a33ba92ad9d7ae8ad6f455244864bed4c6689
 EXPECTED_OUTPUT_SHA256 = "184be1a3bcaee2e2b84a1cd52153a1a99644f505cfa0603b6c8c831a9d065a2a"
 
 # Additional validated stock patch sites (file offsets)
+ENTRY_VALUE_INPUT_1 = 0x117BC   # handle 0x1D: primary input (notify 19 bytes via 0x0E654)
+ENTRY_REF_INPUT_1 = 0x117EC     # report ref -> RAM 0x842E0C (init [0x01, 0x01] = ID 1, Input)
+ENTRY_VALUE_INPUT_2 = 0x1175C   # handle 0x19: unused secondary input
+ENTRY_REF_INPUT_2 = 0x1178C     # report ref -> RAM 0x842E10 (init [0x02, 0x01] = ID 2, Input)
+RAM_INIT_FILE = 0x1214C         # fw 0x18130 -> RAM 0x842E00..0x842FAC
+RAM_INIT_BASE = 0x00842E00
+
 BLE_LOOP_STOP_FILE = 0x0456C
 STOCK_BLE_LOOP_STOP = bytes.fromhex("00 a0 00 a1 00 a2 05 90 dd 9a")  # 0x9B30(0,0,0)
 
@@ -349,6 +356,20 @@ def build_firmware(src: Path, dst: Path, *, allow_unknown: bool = False) -> str:
     total_trailer = (static_ref_addr + len(STATIC_REF)) - CAVE_FILE
 
     validate_stock_firmware(data, total_trailer=total_trailer, map_len=len(NEW_MAP))
+    # Validate input GATT characteristics (handle 0x1D must be Report ID 1 / Input; handle 0x19 is unused ID 2 / Input)
+    in1_val = struct.unpack_from("<HBBIIIII", data, ENTRY_VALUE_INPUT_1)
+    in1_ref = struct.unpack_from("<HBBIIIII", data, ENTRY_REF_INPUT_1)
+    in1_ref_init = bytes(data[RAM_INIT_FILE + (in1_ref[5] - RAM_INIT_BASE) : RAM_INIT_FILE + (in1_ref[5] - RAM_INIT_BASE) + 2])
+    if in1_val[3] < 8 or in1_ref[3] != 2 or in1_ref_init != b"\x01\x01":
+        raise SystemExit(
+            f"primary input GATT entry invalid: alen={in1_val[3]} ref_len={in1_ref[3]} ref_init={in1_ref_init.hex(' ')}"
+        )
+    in2_ref = struct.unpack_from("<HBBIIIII", data, ENTRY_REF_INPUT_2)
+    in2_ref_init = bytes(data[RAM_INIT_FILE + (in2_ref[5] - RAM_INIT_BASE) : RAM_INIT_FILE + (in2_ref[5] - RAM_INIT_BASE) + 2])
+    if in2_ref[3] != 2 or in2_ref_init != b"\x02\x01":
+        raise SystemExit(
+            f"secondary input GATT ref unexpected: ref_len={in2_ref[3]} ref_init={in2_ref_init.hex(' ')}"
+        )
     if data[BLE_LOOP_STOP_FILE : BLE_LOOP_STOP_FILE + len(STOCK_BLE_LOOP_STOP)] != STOCK_BLE_LOOP_STOP:
         raise SystemExit(f"BLE loop stop site is not stock at 0x{BLE_LOOP_STOP_FILE:x}")
     if data[TIMER_TICK_HOOK_FILE : TIMER_TICK_HOOK_FILE + len(STOCK_TIMER_TICK)] != STOCK_TIMER_TICK:

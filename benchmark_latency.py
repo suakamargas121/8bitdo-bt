@@ -1053,7 +1053,7 @@ def print_stats_table(stats: BenchmarkStats, title: str = "Benchmark Results") -
     print(f"    • Peak (Max)       : {stats.max_hz:6.1f} Hz")
     print(f"    • Lowest (Min)     : {stats.min_hz:6.1f} Hz")
     print("-" * 65)
-    print(f"  {_c('\033[1m', 'INTERVAL / LATENCY (ms)')}")
+    print(f"  {_c('\033[1m', 'REPORT INTERVAL (ms)')}")
     print(f"    • Average Interval : {_c('\033[1;36m', f'{stats.mean_ms:6.2f} ms')}")
     print(f"    • Median (p50)     : {stats.median_ms:6.2f} ms")
     print(f"    • 95th Percentile  : {stats.p95_ms:6.2f} ms")
@@ -1133,10 +1133,10 @@ def print_comparison_table(
     if first_stats.mean_ms > second_stats.mean_ms:
         latency_saved = first_stats.mean_ms - second_stats.mean_ms
         pct_saved = (latency_saved / first_stats.mean_ms) * 100.0
-        print(f"  • Input Latency    : {second_label} saves {_c('\033[1;32m', f'{latency_saved:.2f} ms')} per packet ({pct_saved:.1f}% lower interval).")
+        print(f"  • Report Interval  : {second_label} saves {_c('\033[1;32m', f'{latency_saved:.2f} ms')} per packet ({pct_saved:.1f}% lower interval).")
     elif second_stats.mean_ms > first_stats.mean_ms:
         delta_ms = second_stats.mean_ms - first_stats.mean_ms
-        print(f"  • Input Latency    : {second_label} is +{delta_ms:.2f} ms slower per interval than {first_label}.")
+        print(f"  • Report Interval  : {second_label} is +{delta_ms:.2f} ms slower per interval than {first_label}.")
 
     if second_stats.jitter_ms < first_stats.jitter_ms:
         print(f"  • Consistency      : {second_label} delivers {_c('\033[1;32m', f'±{second_stats.jitter_ms:.2f} ms')} jitter vs {first_label}'s ±{first_stats.jitter_ms:.2f} ms.")
@@ -1218,6 +1218,12 @@ def run_rumble_stress_test(
 
     if not backend.supports_rumble():
         print(_c("\033[93m", f"[!] {backend.name} does not support XInput rumble; trying XInput backend..."))
+        xi_all = [b for b in enumerate_available_backends() if isinstance(b, XInputBackend)]
+        if len(xi_all) > 1:
+            raise RuntimeError(
+                f"Found {len(xi_all)} XInput controllers; refusing to guess which one to rumble. "
+                "Re-run with --backend xinput --backend-index <0-3>."
+            )
         xi = auto_select_backend(backend_filter="xinput")
         if xi and xi.supports_rumble():
             backend = xi

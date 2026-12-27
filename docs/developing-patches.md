@@ -1,5 +1,7 @@
 # Developing new firmware patches
 
+> **Historical note:** Parts of the case study below originated from the now-dropped macOS port. The repository now targets Windows XInput over Bluetooth only (`build_fixed_firmware.py` / `flash_ultimate2c.py`). Keep those sections only as historical reverse-engineering context.
+
 This document assumes no prior context. It covers what the device is, how the
 Xbox emulation patch was developed end to end, which tools worked, how to
 reverse engineer a new code path, and how to flash and test safely. Read

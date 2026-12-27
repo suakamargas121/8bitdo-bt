@@ -142,7 +142,32 @@ The hook at `0x5B38` intercepts the notification call and branches to the code c
 - **Buttons [13..14]**: Masks buttons low (`& 0xDB`) and buttons high (`& 0x7C`), aligning them with the Xbox button bitmask.
 - **Tail [15..18]**: Writes `stock[7..8]` paddle-derived byte to `wire[15]` and zeros `wire[16..18]` (previously duplicated the paddle byte into `wire[16]`).
 
-> **Note on trailer budget:** All trailer routines total **218 / 220 bytes** (`0x12340..0x1241A`). Because only 2 bytes remain, the rumble handler reads `buffer[12..13]` directly (matching Windows `xinputhid.sys`'s fixed 8-byte Output Report 3) and does not parse the PID enable mask, duration, start delay, or loop count. Like stock 2.4G/USB XInput (`0x9768`), continuous rumble has no host-crash watchdog — it stops on `(0, 0)` or BLE disconnect.
+> **Note on trailer budget & callback contract:** All trailer routines total **218 / 220 bytes** (`0x12340..0x1241A`). The GATT output entry (`0x1181C`) declares `attr_len = 8`, and live host-side byte sweeps confirmed value byte `0` arrives at `r0 + 9` (so `value[3..4]` = `r0 + 12..13`). Because only 2 bytes remain in the trailer, the handler does not add an explicit length check or parse the PID enable mask, duration, start delay, or loop count. Like stock 2.4G/USB XInput (`0x9768`), continuous rumble has no host-crash watchdog — it stops on `(0, 0)` or BLE disconnect.
+>
+> **Note on HID descriptor `0x97` & GAP name:**
+> - Inside the exact 116-byte report map slot (0 bytes free), Usage `0x97` (4-bit actuator enable mask) inherits `Logical Minimum (0), Logical Maximum (1)` from the preceding Button item. Adding `25 0F` would exceed the 116-byte slot; Windows `xinputhid.sys` accepts the descriptor as written.
+> - Only the PnP ID (`0x2A50` @ `0x11654`, value `0x11488`) is patched to `045E:0B13`. The GAP Device Name (`0x2A00` @ `0x1154C`, value `0x113A4`) and advertising name (`0x1131E`) remain `"8BitDo Ultimate 2C Wireless"`.
+>
+> **Note on input GATT characteristics:**
+> - Primary input (handle `0x1D`, entry `0x117BC`, ref `0x117EC` → RAM `0x842E0C` init `[01, 01]` = Report ID `1`, Input): `alen = 8` applies only to GATT Read; ATT Notify (`0x0E654`) transmits our full 19-byte payload directly from the cave stack buffer.
+> - Secondary stock input (handle `0x19`, entry `0x1175C`, ref `0x1178C` → RAM `0x842E10` init `[02, 01]` = Report ID `2`, Input, `alen = 2`): unused by our report map (no Report ID `2`).
+>
+> **Proof — no double-decrement at `0x9B7C` (stock disassembly):**
+> ```asm
+> 0x09B7A: tloadr   r2, [pc, #52]   ; r2 = 0x008434F9 (timer)
+> 0x09B7C: tloadrb  r1, [r2, #0]    ; \
+> 0x09B7E: tcmp     r1, #0          ;  | 8 bytes replaced by:
+> 0x09B80: tjne     0x09BA0         ;  |   tjl 0x02500; tnop; tnop
+> 0x09B82: tstorerb r1, [r2, #0]    ; /
+> ...
+> 0x09BA0: tsubs    r1, #1          ; <-- UNREACHABLE after hook!
+> 0x09BA2: tj       0x09B82
+> ```
+> Our hook completely bypasses `0x09BA0` and decrements `0x8434F9` exactly **once** per 10 ms tick (a 1-tick buzz transitions `1 → 0` and zeroes `0x8434F7`/`0x8434F8` on the first tick).
+>
+> **Mode-gating proof for `0x456C` vs `0x9B7C`:**
+> - `0x456C` (`stop_if_disconnected`) is reached only via `0x04510` (`0x0788C() == 0`, wireless) → `0x04552` (`0x06448() == 0`, BLE) → `0x04568` (BLE loop). It never runs in 2.4G or USB wired mode.
+> - `0x9B68` (containing `0x9B7C`) runs in the shared main loop (`0x04500`). All three 2.4G/USB game-rumble callers (`0x07D9A`, `0x08BA8`, `0x09768`) pass `r2 = 0`, which hits `tjeq done` inside `0x02500` and leaves motors untouched. Timed buzzes (`r2 > 0`) auto-stop cleanly when their counter hits `0`. Live USB wired and 2.4G rumble behavior remain marked `needs-hardware-test`.
 
 ---
 

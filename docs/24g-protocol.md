@@ -1,5 +1,7 @@
 # 8BitDo Ultimate 2C 2.4GHz Adapter Protocol Spec
 
+> **UNVERIFIED / DO NOT BUILD FROM YET:** Reverse-engineered statically from `8bitdo_ultimate_2c_adapter_v1.03.dat` only. Earlier RE notes conflict on radio rate/channel (`2 Mbps / 2450 MHz` vs `1 Mbps / 2425 MHz`), and the `0x0404 = 0xFA` CRC-16 polynomial/init and whitening settings remain open. Do not treat this spec as build-ready for an nRF52840 dongle until confirmed over the air.
+
 Reverse-engineered from `8bitdo_ultimate_2c_adapter_v1.03.dat` (Telink TC32 binary, `0x1C`-byte wrapper + `0xA000`-byte image loaded at `0x006000`, model ID `0x301C`).
 
 ---
