@@ -1,8 +1,8 @@
-# 8BitDo Ultimate 2C Wireless: Native Xbox Controller Firmware (Windows 11 & macOS)
+# 8BitDo Ultimate 2C Wireless: Native Windows XInput over Bluetooth
 
-This project makes the **8BitDo Ultimate 2C Wireless** (Bluetooth mode, model `0x301B`, Telink B80 SoC) work as a **100% native Xbox Wireless Controller** over Bluetooth on both **Windows 11** and **macOS**, with **zero drivers, zero background tools, and zero latency overhead**.
+This project makes the **8BitDo Ultimate 2C Wireless** (Bluetooth mode, model `0x301B`, Telink B80 SoC) work as a **100% native Xbox Wireless Controller (`045E:0B13`)** over Bluetooth on **Windows 11 / 10**, with **zero drivers, zero background tools, and zero latency overhead**.
 
-Designed specifically for **wireless couch gaming** (e.g. playing on a TV without cables when the original 2.4GHz USB dongle is lost).
+Designed specifically for **wireless gaming** without needing the original 2.4GHz USB dongle.
 
 ---
 
@@ -25,9 +25,6 @@ A custom Telink TC32 firmware patch transforms the controller's Bluetooth presen
    - Injected TC32 code builds standard 19-byte Xbox input reports on every frame directly from native 16-bit Hall-effect stick RAM (`LX=0x8433F4`, `LY=0x8433FE`, `RX=0x8433EC`, `RY=0x8433EE`, inverting `LX`/`RX` to match stock BLE polarity) and clears `wire[16]` to `0`.
    - Fixes swapped LT/RT triggers (10-bit shifted from 8-bit trigger values) and sets BLE `slave_latency = 0` (`0x4100`) so the controller checks in on every 7.5 ms radio event.
 
-4. **macOS Support**:
-   - Fully recognized by Apple's `GameController.framework` and `CoreHaptics` on Apple Silicon and Intel macOS.
-
 ---
 
 ## Disclaimer
@@ -42,19 +39,19 @@ Flashing modified firmware is done entirely at your own risk. The author is not 
 
 - **8BitDo Ultimate 2C Wireless controller** (Model `0x301B`)
 - The official **v1.06 beta firmware** as input (`8bitdo-ultimate-2c-wireless_v1.06-beta_model-0x301B.dat`)
-- **Windows 11 / 10** with Python 3.10+ (or **macOS** with clang)
+- **Windows 11 / 10** with Python 3.10+
 - USB-C cable (for the one-time flash in bootloader mode)
 
 ---
 
-## Quick Start (Windows)
+## Quick Start
 
 ### 1. Build the Patched Firmware
 Place `8bitdo-ultimate-2c-wireless_v1.06-beta_model-0x301B.dat` in the repo root and build `ultimate2c-xbox-windows-rumble.dat`:
 ```powershell
 py -3.12 build_fixed_firmware.py
 ```
-Both `build_fixed_firmware.py` and `patch_ultimate2c_xbox_full.py` share constants, address conversion, stock validation, and Telink CRC32 helpers in [`firmware_patch_common.py`](firmware_patch_common.py).
+Constants, address conversion, stock validation, and Telink CRC32 helpers live in [`firmware_patch_common.py`](firmware_patch_common.py).
 
 ### 2. Flash the Firmware
 1. Turn off the controller (hold Home button until the light turns off).
@@ -87,39 +84,22 @@ Both `build_fixed_firmware.py` and `patch_ultimate2c_xbox_full.py` share constan
 
 ---
 
-## Quick Start (macOS)
-
-1. Build the macOS Xbox Elite firmware from the official 1.06 beta `.dat`:
-   ```sh
-   ./patch-xbox-full-firmware.sh /path/to/8bitdo-ultimate-2c-wireless_v1.06-beta_model-0x301B.dat
-   ```
-2. Put controller in BOOT mode (`LB + RB` + USB cable).
-3. Flash using the macOS shell script (requires `clang` and `python3`):
-   ```sh
-   I_UNDERSTAND_BRICK_RISK=1 ./flash-firmware.sh ultimate2c-1.06beta-xbox-full.dat
-   ```
-   The underlying `ultimate2c_boot_flash` tool defaults to `ultimate2c-1.06beta-xbox-full.dat`, verifies the Telink `KNLT` header and CRC32 before erasing, and accepts both wrapped `.dat` files (`0x1241C` bytes) and raw `.bin` backup dumps (`0x12400` bytes).
-4. Forget and re-pair the controller in macOS System Settings -> Bluetooth.
-5. Optional direct rumble smoke test: compile [`controller_rumble_direct.m`](controller_rumble_direct.m) and run `./build/controller_rumble_direct [vid pid]` (defaults to `0x045E 0x0B22`; pass `0x045E 0x0B13` for the Windows Xbox Wireless build).
-
----
-
 ## Feature Support Matrix
 
-| Feature | Windows 11 (XInput Bluetooth) | macOS (GameController Bluetooth) |
-|---|:---:|:---:|
-| Left / Right Sticks (16-bit analog) | **Yes** | **Yes** |
-| LT / RT Triggers (16-bit analog) | **Yes** | **Yes** |
-| A / B / X / Y | **Yes** | **Yes** |
-| LB / RB Bumpers | **Yes** | **Yes** |
-| View / Menu (Back / Start) | **Yes** | **Yes** |
-| Home (Xbox Guide Button) | **Yes** | **Yes** |
-| L3 / R3 (Stick clicks) | **Yes** | **Yes** |
-| D-pad (all 8 directions) | **Yes** | **Yes** |
-| **Wireless Force-Feedback Rumble** | **Yes (Clamped $2.5\times$, true continuous `r2=0`)** | **Yes (CoreHaptics)** |
-| L4 / R4 Extra Bumpers | Ignored by standard XInput (16-button profile) | Wire-only (Apple Elite limitation) |
-| USB Wired Mode | **Stock (Untouched)** | **Stock (Untouched)** |
-| 2.4GHz Dongle Radio | **Stock (Untouched)** | **Stock (Untouched)** |
+| Feature | Windows 11 / 10 (XInput Bluetooth) |
+|---|:---:|
+| Left / Right Sticks (native 16-bit Hall-effect) | **Yes** |
+| LT / RT Triggers (analog, 256 steps) | **Yes** |
+| A / B / X / Y | **Yes** |
+| LB / RB Bumpers | **Yes** |
+| View / Menu (Back / Start) | **Yes** |
+| Home (Xbox Guide Button) | **Yes** |
+| L3 / R3 (Stick clicks) | **Yes** |
+| D-pad (all 8 directions) | **Yes** |
+| **Wireless Force-Feedback Rumble** | **Yes (Clamped $2.5\times$, true continuous `r2=0`)** |
+| L4 / R4 Extra Bumpers | Ignored by standard XInput (16-button profile) |
+| USB Wired Mode | **Stock (Untouched)** |
+| 2.4GHz Dongle Radio | **Stock (Untouched)** |
 
 ---
 
@@ -129,7 +109,6 @@ Both `build_fixed_firmware.py` and `patch_ultimate2c_xbox_full.py` share constan
 |---|---|
 | Input: Official v1.06 beta (`0x301B`) | `11c8d195d3ca76da24a33ba92ad9d7ae8ad6f455244864bed4c66898e9074bfb` |
 | Output: Windows Rumble Build (`ultimate2c-xbox-windows-rumble.dat`) | `184be1a3bcaee2e2b84a1cd52153a1a99644f505cfa0603b6c8c831a9d065a2a` |
-| Output: macOS Full Wire Build (`ultimate2c-1.06beta-xbox-full.dat`) | `18e2c710def1832177b17dbade1f81b9f2aa8c11bf7e5ce71567d0e6d05f34c1` |
 
 ---
 

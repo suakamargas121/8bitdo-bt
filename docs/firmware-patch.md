@@ -1,26 +1,16 @@
-# The Firmware Patch: macOS GameController & Windows 11 Native XInput
+# The Firmware Patch: Windows 11 Native XInput over Bluetooth
 
-This document describes exactly what the firmware patches change in the 8BitDo Ultimate 2C Wireless (`0x301B`, Telink B80 SoC) firmware, why each change exists, and the technical evidence behind each decision.
+This document describes exactly what the firmware patch changes in the 8BitDo Ultimate 2C Wireless (`0x301B`, Telink B80 SoC) firmware, why each change exists, and the technical evidence behind each decision.
 
-Two build scripts are provided (sharing constants, `fw_addr`, stock validation, and Telink CRC32 helpers via [`firmware_patch_common.py`](../firmware_patch_common.py)):
-1. [`build_fixed_firmware.py`](../build_fixed_firmware.py) $\rightarrow$ `ultimate2c-xbox-windows-rumble.dat`: Tailored for Windows 11 / 10 native XInput (`xinputhid.sys`) with full force-feedback rumble, $2.5\times$ PWM scaling, and verified stick/trigger axes. Also compatible with macOS and Linux.
-2. [`patch_ultimate2c_xbox_full.py`](../patch_ultimate2c_xbox_full.py) $\rightarrow$ `ultimate2c-1.06beta-xbox-full.dat`: The original macOS Apple Silicon target with Elite V2 identity (`045E:0B22`).
+The build script [`build_fixed_firmware.py`](../build_fixed_firmware.py) produces `ultimate2c-xbox-windows-rumble.dat` using shared constants, `fw_addr`, stock validation, and Telink CRC32 helpers from [`firmware_patch_common.py`](../firmware_patch_common.py).
 
 ---
 
-## 1. Problem Statement & Host Drivers
+## 1. Problem Statement & Host Driver
 
-Gamepads operate differently across operating systems over Bluetooth Low Energy (BLE):
-
-### macOS
-- **GameController.framework** matches devices against an internal kernel allowlist (`AppleGameControllerPersonality.kext`).
-- Only allowlisted Vendor/Product IDs are claimed.
-- For Xbox controllers, the driver **strictly parses input reports with the fixed 19-byte Xbox Bluetooth layout**, ignoring arbitrary third-party report maps. Stock 8BitDo 10-byte DirectInput reports result in dead or misaligned buttons.
-
-### Windows 11
 - Windows uses the kernel-mode driver **`xinputhid.sys`** (`C:\Windows\System32\drivers\xinputhid.sys`) to bind BLE gamepads into the standard XInput subsystem (Controllers 0..3).
 - **Code 10 ("Device Cannot Start")**: If the Bluetooth HID Report Descriptor does not adhere to Microsoft's precise Xbox layout specifications or is missing mandatory Force Feedback (rumble) Usages in Output Report 3, `xinputhid.sys` fails during driver initialization (`DriverEntry` / `0x140003ed4`) and leaves a yellow exclamation mark in Device Manager.
-- **Dead Rumble in Stock Firmware**: The stock 8BitDo firmware ships with a broken 1-byte Output Characteristic (`0x1181C`, pointing to `0x84315C` with a null write callback) and an Output Report Reference (`0x11834`) pointing to unpopulated RAM (`0x842E14`), making wireless rumble impossible out of the box on all operating systems.
+- **Dead Rumble in Stock Firmware**: The stock 8BitDo firmware ships with a broken 1-byte Output Characteristic (`0x1181C`, pointing to `0x84315C` with a null write callback) and an Output Report Reference (`0x11834`) pointing to unpopulated RAM (`0x842E14`), making wireless rumble impossible out of the box.
 
 ---
 

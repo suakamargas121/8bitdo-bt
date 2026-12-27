@@ -175,31 +175,28 @@ Every patch script here follows the same shape, and future ones should too:
 - pin both the input and the output SHA-256 in the wrapper script so a
   corrupted or wrong file can never be flashed by mistake.
 
-The two current patch scripts (`build_fixed_firmware.py` and
-`patch_ultimate2c_xbox_full.py`) share their common constants, `fw_addr()`,
-`validate_stock_firmware()`, and `update_telink_crc()` helpers via
+The patch script (`build_fixed_firmware.py`) uses the shared constants,
+`fw_addr()`, `validate_stock_firmware()`, and `update_telink_crc()` helpers in
 [`firmware_patch_common.py`](../firmware_patch_common.py).
 
 ## The experimental loop
 
 1. Edit the patch script.
-2. Build: `./patch-xbox-full-firmware.sh <stock.dat>`.
+2. Build: `py -3.12 build_fixed_firmware.py`.
 3. Verify the diff locally before flashing: rebuild, check the hash matches
    the pinned one (for the current patch), or diff the `.dat` against the
    previous build and confirm only intended regions changed.
 4. **BOOT mode:** hold LB + RB while plugging in USB ("8BitDo Boot").
-5. Flash: `I_UNDERSTAND_BRICK_RISK=1 ./flash-firmware.sh <file.dat>`. The
-   script verifies the hash, backs up the current flash to
-   `backups/controller-flash-<timestamp>-<pid>.bin`, writes and verifies the
-   readback. Keep the backups.
+5. Flash: `py -3.12 flash_ultimate2c.py <file.dat>` (or `flash-firmware.bat`).
+   The script verifies the hash, backs up the current flash to `backups/`,
+   writes and verifies the readback. Keep the backups.
 6. Wake the controller (Home). Re-pair rules:
-   - Report map, identity, or GATT changes → **forget and re-pair** in
-     System Settings, or macOS serves its cached GATT database and you test
-     stale data.
+   - Report map, identity, or GATT changes → **remove and re-pair** in
+     Windows Bluetooth Settings, or Windows serves its cached GATT database.
    - Trailer-only changes (handlers, caves) → just reconnect; no re-pair.
-7. Test the actual target: the game, or a small host program that exercises
-   the path you changed.
-8. Iterate. Each loop is a couple of minutes once the boot tools are built.
+7. Test the actual target: `py -3.12 test_inputs.py`, `py -3.12 test_rumble.py`,
+   and `py -3.12 benchmark_latency.py --quick`.
+8. Iterate. Each loop is a couple of minutes.
 
 ## Tools: what worked, what did not
 
@@ -591,21 +588,15 @@ Telink's TC32 core is based on ARM Thumb with slight opcode adjustments:
 - The controller resets itself when flashing finishes, disconnects from USB
   and comes back over Bluetooth (first to the previously paired identity).
 - `backups/` in this repo holds full pre-flash images; restoring one uses
-  `py -3.12 flash_ultimate2c.py backups/<backup>.bin` on Windows (or
-  `./build/ultimate2c_boot_flash backups/<backup>.bin` on macOS) while the
-  controller is in BOOT mode.
-- The macOS flasher (`ultimate2c_boot_flash.c`) defaults to
-  `ultimate2c-1.06beta-xbox-full.dat`, accepts both wrapped `.dat` files
-  (`0x1241C` bytes) and raw `.bin` flash backup dumps (`0x12400` bytes), and
-  verifies the Telink `KNLT` magic, `hsize`, and stored IEEE CRC32 before
-  erasing flash.
+  `py -3.12 flash_ultimate2c.py backups/<backup>.bin` while the controller is
+  in BOOT mode.
 - Version bytes visible in the flasher output live at `0x01017040`.
 
 ## From zero: checklist for a new patch
 
-1. **Write down the goal as a host-observable behaviour** ("GameController
-   exposes paddle buttons", "the rumble motors spin", "the device appears as
-   X"). Behaviour first; implementation later.
+1. **Write down the goal as a host-observable behaviour** ("XInput exposes
+   16-bit sticks", "the rumble motors spin continuously", "the device appears
+   as `045E:0B13`"). Behaviour first; implementation later.
 2. **Measure the host side before changing anything.** Record what happens
    today, with which tool. If you cannot observe the result, you cannot
    verify the patch.

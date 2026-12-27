@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
-"""8BitDo Ultimate 2C Wireless: Cross-Platform USB Boot Flasher & Backup Tool.
+"""8BitDo Ultimate 2C Wireless: Windows USB Boot Flasher & Backup Tool.
 
-Replicates the protocol of ultimate2c_boot_flash.c and ultimate2c_boot_backup.c
-using python-hidapi.
+Communicates with the Telink B80 USB bootloader using python-hidapi.
 
 Device:
   VID: 0x2DC8 (8BitDo)
@@ -64,9 +63,6 @@ KNOWN_FIRMWARE_SHA256 = {
     ),
     "d4d2d7f7209487623a2b28cdbbd8e15a4506a2256065cff1b357d780969d15ef": (
         "Windows 11 Native XInput Legacy v1 (8-bit sticks, 2.55s hold)"
-    ),
-    "18e2c710def1832177b17dbade1f81b9f2aa8c11bf7e5ce71567d0e6d05f34c1": (
-        "macOS Xbox Elite BLE Full (ultimate2c-1.06beta-xbox-full.dat)"
     ),
     "11c8d195d3ca76da24a33ba92ad9d7ae8ad6f455244864bed4c66898e9074bfb": (
         "Official 8BitDo Stock v1.06 Beta (model 0x301B)"
