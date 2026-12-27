@@ -1,8 +1,8 @@
 # 8BitDo Ultimate 2C Wireless: Native Windows XInput over Bluetooth
 
-This project makes the **8BitDo Ultimate 2C Wireless** (Bluetooth mode, model `0x301B`, Telink B80 SoC) work as a **100% native Xbox Wireless Controller (`045E:0B13`)** over Bluetooth on **Windows 11 / 10**, with **zero drivers, zero background tools, and zero latency overhead**.
+This project makes the **8BitDo Ultimate 2C Wireless** (Bluetooth mode, model `0x301B`, Telink B80 SoC) bind directly to Windows `xinputhid.sys` as an **Xbox Wireless Controller (`045E:0B13`)** over Bluetooth on **Windows 11 / 10** — no background wrapper software (Steam Input, DS4Windows, etc.) required.
 
-Designed specifically for **wireless gaming** without needing the original 2.4GHz USB dongle.
+Designed for **wireless gaming** without needing the original 2.4GHz USB dongle. *(Note: Windows Bluetooth LE still enforces a **7.5 ms minimum connection interval**, so BLE cannot match a 1000 Hz / 1 ms USB cable or 2.4G dongle.)*
 
 ---
 
@@ -31,7 +31,9 @@ A custom Telink TC32 firmware patch transforms the controller's Bluetooth presen
 
 **This project was developed with AI assistance**, including the firmware reverse engineering, opcode disassembly, patch tooling, and flashing scripts.
 
-Flashing modified firmware is done entirely at your own risk. The author is not responsible for a bricked controller, damaged hardware, or lost data. The official 8BitDo updater can always restore stock firmware over USB, and the flashing scripts take automated backups before writing, but proceed with care.
+Flashing modified firmware is done entirely at your own risk. The author is not responsible for a bricked controller, damaged hardware, or lost data. The flasher saves and SHA-256-verifies a pre-flash backup before erasing, and refuses unknown firmware hashes unless `--allow-unknown` is passed. If a bad flash leaves the battery-powered controller frozen (e.g. Windows Code 43), hold **Home** for **10–15 seconds** to force a hard reset, then hold **LB + RB** while plugging in USB to re-enter the hardware-protected bootloader (`2DC8:3208`).
+
+This mod presents Microsoft's Xbox Wireless Controller VID/PID (`045E:0B13`) for driver compatibility; it is an unofficial hobby project and is not affiliated with 8BitDo or Microsoft.
 
 ---
 
@@ -39,7 +41,8 @@ Flashing modified firmware is done entirely at your own risk. The author is not 
 
 - **8BitDo Ultimate 2C Wireless controller** (Model `0x301B`)
 - The official **v1.06 beta firmware** as input (`8bitdo-ultimate-2c-wireless_v1.06-beta_model-0x301B.dat`)
-- **Windows 11 / 10** with Python 3.10+
+- **Windows 11 / 10** with Python 3.10+ (examples use `py -3.12` for multi-Python Windows installs)
+- `pip install -r requirements.txt` (pins `hidapi==0.15.0`)
 - USB-C cable (for the one-time flash in bootloader mode)
 
 ---
@@ -98,8 +101,8 @@ Constants, address conversion, stock validation, and Telink CRC32 helpers live i
 | D-pad (all 8 directions) | **Yes** |
 | **Wireless Force-Feedback Rumble** | **Yes (Clamped $2.5\times$, true continuous `r2=0`)** |
 | L4 / R4 Extra Bumpers | Ignored by standard XInput (16-button profile) |
-| USB Wired Mode | **Stock (Untouched)** |
-| 2.4GHz Dongle Radio | **Stock (Untouched)** |
+| USB Wired Mode | **Mostly stock** *(shares 10 ms tick hook at `0x9B7C`)* |
+| 2.4GHz Dongle Radio | **Mostly stock** *(shares 10 ms tick hook at `0x9B7C`)* |
 
 ---
 

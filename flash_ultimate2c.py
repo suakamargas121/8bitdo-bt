@@ -118,10 +118,15 @@ class Ultimate2cBootDevice:
 
     @classmethod
     def open(cls):
-        """Locate and open the 8BitDo Boot device (2DC8:3208)."""
+        """Locate and open the single 8BitDo Boot device (2DC8:3208)."""
         devices = hid.enumerate(VENDOR_8BITDO, PID_ULTIMATE_2C_BOOT)
         if not devices:
             return None
+        if len(devices) > 1:
+            raise RuntimeError(
+                f"Found {len(devices)} 8BitDo Boot devices (2DC8:3208). "
+                "Disconnect extra controllers so only one target is in BOOT mode."
+            )
         last_err = None
         for dev_info in devices:
             h = hid.device()
@@ -457,14 +462,40 @@ def parse_firmware_file(path: Path) -> tuple[int, int, bytes, int]:
     return parse_firmware_bytes(path.read_bytes(), path.name)
 
 
+def _unique_backup_path(backup_dir: Path, prefix: str) -> Path:
+    """Generate a collision-free backup file path inside backup_dir."""
+    timestamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    pid = os.getpid()
+    candidate = backup_dir / f"{prefix}-{timestamp}-{pid}.bin"
+    counter = 1
+    while candidate.exists():
+        candidate = backup_dir / f"{prefix}-{timestamp}-{pid}-{counter}.bin"
+        counter += 1
+    return candidate
+
+
 def perform_backup(boot_dev: Ultimate2cBootDevice, out_path: Path):
+    if out_path.exists():
+        raise FileExistsError(f"Refusing to overwrite existing backup file: {out_path}")
     out_path.parent.mkdir(parents=True, exist_ok=True)
     print(f"Reading flash 0x{DEFAULT_FLASH_ADDR:x}..0x{DEFAULT_FLASH_ADDR + DEFAULT_FLASH_LEN:x} ...")
     data = boot_dev.dump_flash(
         DEFAULT_FLASH_ADDR, DEFAULT_FLASH_LEN, progress_printer("Backing up")
     )
-    out_path.write_bytes(data)
-    print(f"Backup saved to: {out_path} ({len(data)} bytes)")
+    expected_sha = hashlib.sha256(data).hexdigest()
+    # Exclusive create ('xb') guarantees we never clobber an existing backup
+    with out_path.open("xb") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    readback = out_path.read_bytes()
+    actual_sha = hashlib.sha256(readback).hexdigest()
+    if len(readback) != len(data) or actual_sha != expected_sha:
+        raise IOError(
+            f"Backup verification on disk failed for {out_path} "
+            f"(size {len(readback)}/{len(data)}, sha {actual_sha} != {expected_sha})"
+        )
+    print(f"Backup saved and verified: {out_path} ({len(data)} bytes, SHA-256 {actual_sha})")
     return data
 
 
@@ -510,7 +541,12 @@ def main():
         "--yes",
         "-y",
         action="store_true",
-        help="Acknowledge flash risk and skip interactive prompt.",
+        help="Acknowledge flash risk and skip interactive prompt for known builds.",
+    )
+    parser.add_argument(
+        "--allow-unknown",
+        action="store_true",
+        help="Allow flashing a CRC-valid firmware whose SHA-256 is not in KNOWN_FIRMWARE_SHA256.",
     )
     args = parser.parse_args()
 
@@ -542,9 +578,10 @@ def main():
             backup_target = Path(args.backup)
             if backup_target.exists() and backup_target.is_dir():
                 sys.exit(f"[-] Backup target is a directory, expected a file path: {backup_target}")
+            if backup_target.exists():
+                sys.exit(f"[-] Backup file already exists (refusing to overwrite): {backup_target}")
         else:
-            timestamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-            backup_target = DEFAULT_BACKUP_DIR / f"controller-flash-{timestamp}.bin"
+            backup_target = _unique_backup_path(DEFAULT_BACKUP_DIR, "controller-flash")
 
     # Locate boot device
     print("\nScanning for 8BitDo controller in BOOT mode (2DC8:3208)...")
@@ -607,6 +644,13 @@ def main():
             except Exception as e:
                 sys.exit(f"[-] Verification failed: {e}")
 
+        # Refuse unknown hashes unless explicitly opted in
+        if not known_desc and not args.allow_unknown:
+            sys.exit(
+                f"[-] Refusing to flash unknown firmware SHA-256: {fw_sha}\n"
+                "    Pass --allow-unknown only if you built and audited this image yourself."
+            )
+
         # Risk confirmation
         env_risk = os.environ.get("I_UNDERSTAND_BRICK_RISK") == "1"
         if not (args.confirm or env_risk):
@@ -623,9 +667,8 @@ def main():
                 print("Aborted by user.")
                 sys.exit(0)
 
-        # 1. Mandatory pre-flash backup
-        timestamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-        backup_file = DEFAULT_BACKUP_DIR / f"pre-flash-{timestamp}.bin"
+        # 1. Mandatory pre-flash backup (exclusive create + disk SHA-256 verification)
+        backup_file = _unique_backup_path(DEFAULT_BACKUP_DIR, "pre-flash")
         print("\n[Step 1/4] Taking mandatory pre-flash backup...")
         try:
             perform_backup(boot_dev, backup_file)
@@ -644,6 +687,8 @@ def main():
         except Exception as e:
             print(f"\n[-] ERROR: Verification failed! {e}")
             print("Controller has been left in BOOT mode for recovery.")
+            print(f"To restore your verified pre-flash backup, run:")
+            print(f'  py -3.12 "{Path(__file__).resolve()}" --allow-unknown "{backup_file}"')
             sys.exit(2)
 
         # 4. Reboot

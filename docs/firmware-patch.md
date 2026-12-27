@@ -136,11 +136,13 @@ The stock firmware constructs a 10-byte input report at `sp` inside `0x59CC`:
 ```
 
 The hook at `0x5B38` intercepts the notification call and branches to the code cave at `0x12340`. The cave constructs the 19-byte Xbox payload:
-- **Stick Axes [0..7]**: Duplicates 8-bit stick bytes into 16-bit LE words.
+- **Stick Axes [0..7]**: Reads native 16-bit Hall-effect stick RAM directly (`0x008433EC` base: `LX=+8`, `LY=+18`, `RX=+0`, `RY=+2`) as little-endian 16-bit words, bitwise-inverting `LX` and `RX` (`~val & 0xFFFF`) to match stock BLE polarity (`0x05AF6`/`0x05B0E`).
 - **Triggers [8..11]**: Maps `stock[6]` to LT (`wire[8..9]`) and `stock[5]` to RT (`wire[10..11]`) shifted left by 2 (10-bit value in 16-bit field), correcting swapped triggers.
 - **Hat [12]**: Maps stock 0..7 (center 15) to Xbox 1..8 (center 0).
 - **Buttons [13..14]**: Masks buttons low (`& 0xDB`) and buttons high (`& 0x7C`), aligning them with the Xbox button bitmask.
-- **Tail [15..18]**: Writes paddles to 15/16 and zeros to 17/18.
+- **Tail [15..18]**: Writes `stock[7..8]` paddle-derived byte to `wire[15]` and zeros `wire[16..18]` (previously duplicated the paddle byte into `wire[16]`).
+
+> **Note on trailer budget:** All trailer routines total **218 / 220 bytes** (`0x12340..0x1241A`). Because only 2 bytes remain, the rumble handler reads `buffer[12..13]` directly (matching Windows `xinputhid.sys`'s fixed 8-byte Output Report 3) and does not parse the PID enable mask, duration, start delay, or loop count. Like stock 2.4G/USB XInput (`0x9768`), continuous rumble has no host-crash watchdog — it stops on `(0, 0)` or BLE disconnect.
 
 ---
 

@@ -24,8 +24,12 @@ from firmware_patch_common import (
     validate_stock_firmware,
 )
 
-DEFAULT_SRC = Path("8bitdo-ultimate-2c-wireless_v1.06-beta_model-0x301B.dat")
-DEFAULT_DST = Path("ultimate2c-xbox-windows-rumble.dat")
+SCRIPT_DIR = Path(__file__).resolve().parent
+DEFAULT_SRC = SCRIPT_DIR / "8bitdo-ultimate-2c-wireless_v1.06-beta_model-0x301B.dat"
+DEFAULT_DST = SCRIPT_DIR / "ultimate2c-xbox-windows-rumble.dat"
+
+EXPECTED_INPUT_SHA256 = "11c8d195d3ca76da24a33ba92ad9d7ae8ad6f455244864bed4c66898e9074bfb"
+EXPECTED_OUTPUT_SHA256 = "184be1a3bcaee2e2b84a1cd52153a1a99644f505cfa0603b6c8c831a9d065a2a"
 
 # Additional validated stock patch sites (file offsets)
 BLE_LOOP_STOP_FILE = 0x0456C
@@ -75,7 +79,8 @@ NEW_MAP = bytes.fromhex(
     "c0c0"
 )
 
-assert len(NEW_MAP) <= STOCK_MAP_LEN, f"Map too big: {len(NEW_MAP)} > {STOCK_MAP_LEN}"
+if len(NEW_MAP) > STOCK_MAP_LEN:
+    raise SystemExit(f"Map too big: {len(NEW_MAP)} > {STOCK_MAP_LEN}")
 
 STATIC_REF = bytes.fromhex("03 02")
 
@@ -147,11 +152,13 @@ class _TC32Asm:
         self.h(0x4000 | ((imm5 & 31) << 6) | (rb << 3) | rd)
 
     def tloadrh(self, rd: int, rb: int, byte_off: int) -> None:
-        assert 0 <= byte_off <= 62 and byte_off % 2 == 0
+        if not (0 <= byte_off <= 62 and byte_off % 2 == 0):
+            raise ValueError(f"invalid tloadrh offset: {byte_off}")
         self.h(0x2800 | ((byte_off // 2) << 6) | (rb << 3) | rd)
 
     def tstorerh(self, rd: int, rb: int, byte_off: int) -> None:
-        assert 0 <= byte_off <= 62 and byte_off % 2 == 0
+        if not (0 <= byte_off <= 62 and byte_off % 2 == 0):
+            raise ValueError(f"invalid tstorerh offset: {byte_off}")
         self.h(0x2000 | ((byte_off // 2) << 6) | (rb << 3) | rd)
 
     def tloadr_pc(self, rd: int, label: str) -> None:
@@ -170,16 +177,20 @@ class _TC32Asm:
             pc = self.base + off
             tgt = self.labels[label]
             if kind == "pcrel":
-                assert tgt % 4 == 0, f"unaligned literal {label} @ 0x{tgt:x}"
+                if tgt % 4 != 0:
+                    raise ValueError(f"unaligned literal {label} @ 0x{tgt:x}")
                 delta = tgt - ((pc + 4) & ~3)
-                assert 0 <= delta <= 255 * 4 and delta % 4 == 0
+                if not (0 <= delta <= 255 * 4 and delta % 4 == 0):
+                    raise ValueError(f"pcrel {label} out of range from 0x{pc:x}: {delta}")
                 word = struct.unpack_from("<H", self.buf, off)[0]
                 struct.pack_into("<H", self.buf, off, word | (delta // 4))
             elif kind == "jcond":
                 diff = tgt - (pc + 4)
-                assert diff % 2 == 0
+                if diff % 2 != 0:
+                    raise ValueError(f"unaligned branch target {label} @ 0x{tgt:x}")
                 rel = diff // 2
-                assert -128 <= rel <= 127
+                if not (-128 <= rel <= 127):
+                    raise ValueError(f"jcond {label} out of range: {rel}")
                 word = struct.unpack_from("<H", self.buf, off)[0]
                 struct.pack_into("<H", self.buf, off, word | (rel & 0xFF))
         return bytes(self.buf)
@@ -187,9 +198,11 @@ class _TC32Asm:
 
 def _encode_tjl(pc: int, target: int) -> bytes:
     diff = target - (pc + 4)
-    assert diff % 2 == 0
+    if diff % 2 != 0:
+        raise ValueError(f"unaligned tjl target 0x{target:x} from 0x{pc:x}")
     off = diff // 2
-    assert -(1 << 21) <= off < (1 << 21)
+    if not (-(1 << 21) <= off < (1 << 21)):
+        raise ValueError(f"tjl out of range: 0x{pc:x} -> 0x{target:x}")
     return struct.pack("<HH", 0x9000 | ((off >> 11) & 0x7FF), 0x9800 | (off & 0x7FF))
 
 
@@ -211,12 +224,15 @@ def _build_16bit_cave(base: int) -> bytes:
 
     # Reuse proven triggers/hat/buttons/paddles/notify/return, clearing wire[16] to 0
     tail = bytearray(CAVE[0x20:])
-    assert tail[0x4A:0x52] == bytes.fromhex("22 44 00 a0 60 44 a0 44")
+    if tail[0x4A:0x52] != bytes.fromhex("22 44 00 a0 60 44 a0 44"):
+        raise SystemExit(f"unexpected CAVE tail bytes: {tail[0x4A:0x52].hex(' ')}")
     tail[0x4A:0x52] = bytes.fromhex("00 a0 20 44 60 44 a0 44")
     orig_notify_pc = CAVE_FILE + 0x7A
     orig_ret_pc = CAVE_FILE + 0x80
-    assert tail[0x5A:0x5E] == _encode_tjl(orig_notify_pc, FN_ATT_NOTIFY)
-    assert tail[0x60:0x64] == _encode_tjl(orig_ret_pc, FN_HOOK_RETURN)
+    if tail[0x5A:0x5E] != _encode_tjl(orig_notify_pc, FN_ATT_NOTIFY):
+        raise SystemExit("unexpected CAVE notify branch encoding")
+    if tail[0x60:0x64] != _encode_tjl(orig_ret_pc, FN_HOOK_RETURN):
+        raise SystemExit("unexpected CAVE return branch encoding")
     tail[0x5A:0x5E] = _encode_tjl(a.pc + 0x5A, FN_ATT_NOTIFY)
     tail[0x60:0x64] = _encode_tjl(a.pc + 0x60, FN_HOOK_RETURN)
     a.buf += tail
@@ -303,13 +319,21 @@ def _build_timer_tick_hook(base: int) -> bytes:
     return a.finalize()
 
 
-def build_firmware(src: Path, dst: Path) -> None:
+def build_firmware(src: Path, dst: Path, *, allow_unknown: bool = False) -> str:
     if not src.is_file():
         raise SystemExit(f"input firmware not found: {src}")
     if src.resolve() == dst.resolve():
         raise SystemExit(f"refusing to overwrite input firmware in-place: {dst}")
 
-    data = bytearray(src.read_bytes())
+    raw_src = src.read_bytes()
+    src_sha = hashlib.sha256(raw_src).hexdigest()
+    if not allow_unknown and src_sha != EXPECTED_INPUT_SHA256:
+        raise SystemExit(
+            f"input SHA-256 mismatch:\n  got:      {src_sha}\n  expected: {EXPECTED_INPUT_SHA256}\n"
+            "Pass --allow-unknown only if intentionally testing a different base image."
+        )
+
+    data = bytearray(raw_src)
 
     # Assemble trailer blocks in file-offset space
     cave_addr = CAVE_FILE
@@ -378,10 +402,15 @@ def build_firmware(src: Path, dst: Path) -> None:
 
     # 8. Telink CRC
     stored_crc = update_telink_crc(data)
+    sha = hashlib.sha256(data).hexdigest()
+    if not allow_unknown and sha != EXPECTED_OUTPUT_SHA256:
+        raise SystemExit(
+            f"output SHA-256 mismatch (refusing to write):\n"
+            f"  got:      {sha}\n  expected: {EXPECTED_OUTPUT_SHA256}"
+        )
 
     dst.parent.mkdir(parents=True, exist_ok=True)
     dst.write_bytes(data)
-    sha = hashlib.sha256(data).hexdigest()
     print(f"Generated {dst.name} ({len(data)} bytes, CRC 0x{stored_crc:08x}, SHA-256 {sha})")
     print("  PnP ID: VID=0x045E PID=0x0B13 (Xbox Wireless Controller)")
     print(f"  Report Map: {len(NEW_MAP)} bytes (Full Input + 5-usage Force-Feedback Output Report 3)")
@@ -391,6 +420,7 @@ def build_firmware(src: Path, dst: Path) -> None:
     )
     print(f"  Timer tick hook: {len(timer_hook_bytes)}/{TIMER_HOOK_CAVE_LEN} bytes at 0x{TIMER_HOOK_CAVE_FILE:x}")
     print("  BLE conn params: min=7.5ms max=7.5ms slave_latency=0")
+    return sha
 
 
 def main() -> None:
@@ -402,8 +432,13 @@ def main() -> None:
     )
     parser.add_argument("src", nargs="?", type=Path, default=DEFAULT_SRC)
     parser.add_argument("dst", nargs="?", type=Path, default=DEFAULT_DST)
+    parser.add_argument(
+        "--allow-unknown",
+        action="store_true",
+        help="Skip pinned input/output SHA-256 checks.",
+    )
     args = parser.parse_args()
-    build_firmware(args.src, args.dst)
+    build_firmware(args.src, args.dst, allow_unknown=args.allow_unknown)
 
 
 if __name__ == "__main__":
